@@ -36,7 +36,7 @@ def read_root():
     }
 
 
-@app.get("/health", tags=["Health"])
+@app.get("/status", tags=["Health"])
 def health_check(response: Response):
     db_status = check_db_connection()
     frappe_status = frappe_client.check_connection()
