@@ -1,10 +1,29 @@
+import logging
 from collections import defaultdict
 from typing import Any, Dict, List, Optional
+
+from app.core.exceptions import EntityNotFoundError, InvalidParameterError
 from app.integrations.frappe.client import frappe_client
-from app.services.signal_engine import (
-    evaluate_customer,
-    calculate_portfolio_value_percentiles,
+from app.schemas.customer import (
+    CustomerFinancialSummary,
+    CustomerFullProfileResponse,
+    CustomerProfileHeader,
+    CustomerQuickViewResponse,
+    CustomerQuickViewScores,
+    CustomerQuickViewWhat,
+    CustomerQuickViewWho,
+    CustomerQuickViewWhy,
+    LiveSignalItem,
+    PriorityCustomerItem,
+    PriorityQueueResponse,
+    SummaryKPIs,
 )
+from app.services.signal_engine import (
+    calculate_portfolio_value_percentiles,
+    evaluate_customer,
+)
+
+logger = logging.getLogger("faro.customer_service")
 
 
 class CustomerService:
@@ -17,12 +36,23 @@ class CustomerService:
         risk_filter: Optional[str] = None,
         limit: int = 50,
         offset: int = 0,
-    ) -> Dict[str, Any]:
+    ) -> PriorityQueueResponse:
         """
         Fetches all active loans and related operational signals from Frappe NBFC,
         groups them by customer/applicant, evaluates the deterministic Signal Engine,
-        ranks them by Priority Score, and returns the Priority Queue.
+        ranks them by Priority Score, and returns the typed Priority Queue.
         """
+        if limit < 1 or limit > 200:
+            raise InvalidParameterError(
+                detail="Limit must be between 1 and 200",
+                parameter_name="limit",
+            )
+        if offset < 0:
+            raise InvalidParameterError(
+                detail="Offset must be non-negative",
+                parameter_name="offset",
+            )
+
         # 1. Fetch all loans
         loan_fields = [
             "name",
@@ -126,7 +156,6 @@ class CustomerService:
                 {"name": cust_id, "customer_name": cust_id}
             )
 
-            # Gather related schedules and demands for this customer's loans
             cust_schedules: List[Dict[str, Any]] = []
             cust_demands: List[Dict[str, Any]] = []
             for l in cust_loans:
@@ -145,7 +174,7 @@ class CustomerService:
                 issues=cust_issues,
                 portfolio_value_percentiles=portfolio_percentiles,
             )
-            evaluated_queue.append(eval_res)
+            evaluated_queue.append(eval_res.model_dump())
 
         # 9. Sort by Priority Score DESC, then Signal Score DESC, then Total Exposure DESC
         evaluated_queue.sort(
@@ -176,20 +205,19 @@ class CustomerService:
             1 for x in evaluated_queue if x["urgency_level"] in ["IMMEDIATE", "HIGH"]
         )
 
-        # Extract top 4 for live ticker
-        live_signals = [
-            {
-                "customer_id": item["customer_id"],
-                "customer_name": item["customer_name"],
-                "primary_signal": item["primary_signal"],
-                "urgency_level": item["urgency_level"],
-                "risk_level": item["risk_level"],
-                "action_label": item["recommended_action"]["label"],
-                "timeframe": item["recommended_action"]["timeframe"],
-                "loan_product": item["primary_loan"]["loan_product"] if item.get("primary_loan") else "General",
-                "customer_group": item["customer_group"],
-                "total_exposure": item["total_exposure"],
-            }
+        live_signals: List[LiveSignalItem] = [
+            LiveSignalItem(
+                customer_id=item["customer_id"],
+                customer_name=item["customer_name"],
+                primary_signal=item["primary_signal"],
+                urgency_level=item["urgency_level"],
+                risk_level=item["risk_level"],
+                action_label=item["recommended_action"]["label"],
+                timeframe=item["recommended_action"]["timeframe"],
+                loan_product=item["primary_loan"]["loan_product"] if item.get("primary_loan") and item["primary_loan"].get("loan_product") else "General",
+                customer_group=item["customer_group"],
+                total_exposure=item["total_exposure"],
+            )
             for item in evaluated_queue
             if item["urgency_level"] in ["IMMEDIATE", "HIGH"]
         ]
@@ -214,40 +242,70 @@ class CustomerService:
                 or query in x.get("industry", "").lower()
             ]
 
-        paginated_items = filtered_queue[offset : offset + limit]
+        paginated_raw = filtered_queue[offset : offset + limit]
+        items = [PriorityCustomerItem.model_validate(x) for x in paginated_raw]
 
-        return {
-            "total": len(filtered_queue),
-            "unfiltered_total": total_customers,
-            "limit": limit,
-            "offset": offset,
-            "summary_kpis": {
-                "total_customers": total_customers,
-                "action_needed_count": action_needed_count,
-                "critical_risk_count": critical_count,
-                "high_risk_count": high_risk_count,
-                "medium_risk_count": medium_risk_count,
-                "low_risk_count": low_risk_count,
-                "at_risk_exposure": at_risk_exposure,
-            },
-            "live_signals": live_signals,
-            "items": paginated_items,
-        }
+        summary_kpis = SummaryKPIs(
+            total_customers=total_customers,
+            action_needed_count=action_needed_count,
+            critical_risk_count=critical_count,
+            high_risk_count=high_risk_count,
+            medium_risk_count=medium_risk_count,
+            low_risk_count=low_risk_count,
+            at_risk_exposure=at_risk_exposure,
+        )
 
-    def get_customer_quick_view(self, customer_id: str) -> Dict[str, Any]:
+        return PriorityQueueResponse(
+            total=len(filtered_queue),
+            unfiltered_total=total_customers,
+            limit=limit,
+            offset=offset,
+            summary_kpis=summary_kpis,
+            live_signals=live_signals,
+            items=items,
+        )
+
+    def get_customer_quick_view(self, customer_id: str) -> CustomerQuickViewResponse:
         """
         Returns full WHO / WHY / WHAT payload for a single customer drawer.
+        Raises EntityNotFoundError if customer does not exist.
         """
-        # 1. Fetch Customer
+        if not customer_id or not customer_id.strip():
+            raise InvalidParameterError(
+                detail="Customer ID is required",
+                parameter_name="customer_id",
+            )
+
+        # 1. Fetch Customer record
+        customer_doc = None
         try:
             customer_doc = self.client.get_doc(doctype="Customer", name=customer_id)
-        except Exception:
-            customers = self.client.get_list(
-                doctype="Customer",
-                filters={"name": customer_id},
-                limit_page_length=1,
+        except EntityNotFoundError:
+            # Try matching by name or customer_name in customer list
+            try:
+                customers = self.client.get_list(
+                    doctype="Customer",
+                    filters={"name": customer_id},
+                    limit_page_length=1,
+                )
+                if not customers:
+                    customers = self.client.get_list(
+                        doctype="Customer",
+                        filters={"customer_name": customer_id},
+                        limit_page_length=1,
+                    )
+                if customers:
+                    customer_doc = customers[0]
+            except Exception as exc:
+                logger.warning(f"Error checking customer list for {customer_id}: {exc}")
+                customer_doc = None
+
+        if not customer_doc:
+            raise EntityNotFoundError(
+                detail=f"Customer '{customer_id}' not found",
+                entity_name="Customer",
+                entity_id=customer_id,
             )
-            customer_doc = customers[0] if customers else {"name": customer_id, "customer_name": customer_id}
 
         # 2. Fetch Loans for this applicant
         loan_fields = [
@@ -281,26 +339,39 @@ class CustomerService:
         schedules: List[Dict[str, Any]] = []
         demands: List[Dict[str, Any]] = []
         if loan_names:
-            schedules = self.client.get_list(
-                doctype="Loan Repayment Schedule",
-                fields=["name", "loan", "total_installments_overdue", "status", "monthly_repayment_amount"],
-                filters={"loan": ["in", loan_names]},
-                limit_page_length=200,
-            )
-            demands = self.client.get_list(
-                doctype="Loan Demand",
-                fields=["name", "loan", "outstanding_amount", "demand_date"],
-                filters={"loan": ["in", loan_names]},
-                limit_page_length=200,
-            )
+            try:
+                schedules = self.client.get_list(
+                    doctype="Loan Repayment Schedule",
+                    fields=["name", "loan", "total_installments_overdue", "status", "monthly_repayment_amount"],
+                    filters={"loan": ["in", loan_names]},
+                    limit_page_length=200,
+                )
+            except Exception as exc:
+                logger.warning(f"Error fetching schedules for quick view customer {customer_id}: {exc}")
+                schedules = []
+
+            try:
+                demands = self.client.get_list(
+                    doctype="Loan Demand",
+                    fields=["name", "loan", "outstanding_amount", "demand_date"],
+                    filters={"loan": ["in", loan_names]},
+                    limit_page_length=200,
+                )
+            except Exception as exc:
+                logger.warning(f"Error fetching demands for quick view customer {customer_id}: {exc}")
+                demands = []
 
         # 4. Fetch Issues for this customer
-        issues = self.client.get_list(
-            doctype="Issue",
-            fields=["name", "customer", "status", "priority", "subject", "opening_date", "description"],
-            filters={"customer": customer_id},
-            limit_page_length=50,
-        )
+        try:
+            issues = self.client.get_list(
+                doctype="Issue",
+                fields=["name", "customer", "status", "priority", "subject", "opening_date", "description"],
+                filters={"customer": customer_id},
+                limit_page_length=50,
+            )
+        except Exception as exc:
+            logger.warning(f"Error fetching issues for quick view customer {customer_id}: {exc}")
+            issues = []
 
         # 5. Evaluate via Signal Engine
         eval_res = evaluate_customer(
@@ -311,66 +382,103 @@ class CustomerService:
             issues=issues,
         )
 
-        return {
-            "customer_id": customer_id,
-            "who": {
-                "customer_name": eval_res["customer_name"],
-                "customer_type": eval_res["customer_type"],
-                "customer_group": eval_res["customer_group"],
-                "market_segment": eval_res["market_segment"],
-                "territory": eval_res["territory"],
-                "industry": eval_res["industry"],
-                "total_exposure": eval_res["total_exposure"],
-                "loan_count": eval_res["loan_count"],
-                "primary_loan": eval_res["primary_loan"],
-                "loans": loans,
-            },
-            "why": {
-                "signals": eval_res["signals"],
-                "primary_signal": eval_res["primary_signal"],
-                "signals_count": eval_res["signals_count"],
-                "health_score": eval_res["health_score"],
-                "signal_score": eval_res["signal_score"],
-                "risk_level": eval_res["risk_level"],
-                "family_scores": eval_res["family_scores"],
-                "issues": issues,
-            },
-            "what": {
-                "recommended_action": eval_res["recommended_action"],
-                "conversation_guidance": eval_res["conversation_guidance"],
-            },
-            "scores": {
-                "priority_score": eval_res["priority_score"],
-                "signal_score": eval_res["signal_score"],
-                "value_score": eval_res["value_score"],
-                "urgency_score": eval_res["urgency_score"],
-                "health_score": eval_res["health_score"],
-                "risk_level": eval_res["risk_level"],
-                "urgency_level": eval_res["urgency_level"],
-            },
-        }
+        who_obj = CustomerQuickViewWho(
+            customer_name=eval_res.customer_name,
+            customer_type=eval_res.customer_type,
+            customer_group=eval_res.customer_group,
+            market_segment=eval_res.market_segment,
+            territory=eval_res.territory,
+            industry=eval_res.industry,
+            total_exposure=eval_res.total_exposure,
+            loan_count=eval_res.loan_count,
+            primary_loan=eval_res.primary_loan.model_dump() if eval_res.primary_loan else None,
+            loans=loans,
+        )
 
-    def get_customer_full_profile(self, customer_id: str) -> Dict[str, Any]:
+        why_obj = CustomerQuickViewWhy(
+            signals=eval_res.signals,
+            primary_signal=eval_res.primary_signal,
+            signals_count=eval_res.signals_count,
+            health_score=eval_res.health_score,
+            signal_score=eval_res.signal_score,
+            risk_level=eval_res.risk_level,
+            family_scores=eval_res.family_scores,
+            issues=issues,
+        )
+
+        what_obj = CustomerQuickViewWhat(
+            recommended_action=eval_res.recommended_action,
+            conversation_guidance=eval_res.conversation_guidance,
+        )
+
+        scores_obj = CustomerQuickViewScores(
+            priority_score=eval_res.priority_score,
+            signal_score=eval_res.signal_score,
+            value_score=eval_res.value_score,
+            urgency_score=eval_res.urgency_score,
+            health_score=eval_res.health_score,
+            risk_level=eval_res.risk_level,
+            urgency_level=eval_res.urgency_level,
+        )
+
+        return CustomerQuickViewResponse(
+            customer_id=customer_id,
+            who=who_obj,
+            why=why_obj,
+            what=what_obj,
+            scores=scores_obj,
+        )
+
+    def get_customer_full_profile(self, customer_id: str) -> CustomerFullProfileResponse:
         """
         Returns complete customer dossier for the dedicated Full Profile Page.
-        Aggregates customer profile, all loans, full repayment ledger, demands,
-        schedules, service grievances, and AI Copilot guidance.
+        Raises EntityNotFoundError if customer does not exist.
         """
-        # 1. Fetch Customer
+        if not customer_id or not customer_id.strip():
+            raise InvalidParameterError(
+                detail="Customer ID is required",
+                parameter_name="customer_id",
+            )
+
+        # 1. Fetch Customer record
+        customer_doc = None
         try:
             customer_doc = self.client.get_doc(doctype="Customer", name=customer_id)
-        except Exception:
-            customers = self.client.get_list(
-                doctype="Customer",
-                fields=[
-                    "name", "customer_name", "customer_type", "customer_group",
-                    "territory", "market_segment", "industry", "mobile_no",
-                    "email_id", "primary_address", "tax_id", "website", "creation"
-                ],
-                filters={"name": customer_id},
-                limit_page_length=1,
+        except EntityNotFoundError:
+            try:
+                customers = self.client.get_list(
+                    doctype="Customer",
+                    fields=[
+                        "name", "customer_name", "customer_type", "customer_group",
+                        "territory", "market_segment", "industry", "mobile_no",
+                        "email_id", "primary_address", "tax_id", "website", "creation"
+                    ],
+                    filters={"name": customer_id},
+                    limit_page_length=1,
+                )
+                if not customers:
+                    customers = self.client.get_list(
+                        doctype="Customer",
+                        fields=[
+                            "name", "customer_name", "customer_type", "customer_group",
+                            "territory", "market_segment", "industry", "mobile_no",
+                            "email_id", "primary_address", "tax_id", "website", "creation"
+                        ],
+                        filters={"customer_name": customer_id},
+                        limit_page_length=1,
+                    )
+                if customers:
+                    customer_doc = customers[0]
+            except Exception as exc:
+                logger.warning(f"Error checking customer list for full profile {customer_id}: {exc}")
+                customer_doc = None
+
+        if not customer_doc:
+            raise EntityNotFoundError(
+                detail=f"Customer '{customer_id}' not found",
+                entity_name="Customer",
+                entity_id=customer_id,
             )
-            customer_doc = customers[0] if customers else {"name": customer_id, "customer_name": customer_id}
 
         # 2. Fetch all loans for this customer
         loan_fields = [
@@ -406,7 +514,8 @@ class CustomerService:
                     filters={"loan": ["in", loan_names]},
                     limit_page_length=200,
                 )
-            except Exception:
+            except Exception as exc:
+                logger.warning(f"Error fetching schedules for full profile customer {customer_id}: {exc}")
                 schedules = []
 
             try:
@@ -420,7 +529,8 @@ class CustomerService:
                     limit_page_length=200,
                     order_by="demand_date desc",
                 )
-            except Exception:
+            except Exception as exc:
+                logger.warning(f"Error fetching demands for full profile customer {customer_id}: {exc}")
                 demands = []
 
             try:
@@ -435,7 +545,8 @@ class CustomerService:
                     limit_page_length=200,
                     order_by="posting_date desc",
                 )
-            except Exception:
+            except Exception as exc:
+                logger.warning(f"Error fetching repayments for full profile customer {customer_id}: {exc}")
                 repayments = []
 
         # 4. Fetch service issues
@@ -447,7 +558,8 @@ class CustomerService:
                 limit_page_length=100,
                 order_by="opening_date desc",
             )
-        except Exception:
+        except Exception as exc:
+            logger.warning(f"Error fetching issues for full profile customer {customer_id}: {exc}")
             issues = []
 
         # 5. Evaluate deterministic signals
@@ -466,39 +578,43 @@ class CustomerService:
         total_repaid = sum(float(r.get("amount_paid") or 0.0) for r in repayments)
         total_shortfall = sum(float(r.get("shortfall_amount") or 0.0) for r in repayments)
 
-        return {
-            "customer_id": customer_id,
-            "customer": {
-                "name": customer_doc.get("name") or customer_id,
-                "customer_name": customer_doc.get("customer_name") or customer_id,
-                "customer_type": customer_doc.get("customer_type") or "Company",
-                "customer_group": customer_doc.get("customer_group") or "Commercial",
-                "market_segment": customer_doc.get("market_segment") or "Middle Income",
-                "territory": customer_doc.get("territory") or "India",
-                "industry": customer_doc.get("industry") or "",
-                "mobile_no": customer_doc.get("mobile_no") or "",
-                "email_id": customer_doc.get("email_id") or "",
-                "primary_address": customer_doc.get("primary_address") or "",
-                "tax_id": customer_doc.get("tax_id") or "",
-                "website": customer_doc.get("website") or "",
-                "creation": customer_doc.get("creation") or "",
-            },
-            "financial_summary": {
-                "total_sanctioned": total_sanctioned,
-                "total_disbursed": total_disbursed,
-                "total_outstanding_demand": total_outstanding_demand,
-                "total_repaid": total_repaid,
-                "total_shortfall": total_shortfall,
-                "active_loans_count": len([l for l in loans if l.get("status") in ["Active", "Disbursed"]]),
-                "total_loans_count": len(loans),
-            },
-            "loans": loans,
-            "schedules": schedules,
-            "demands": demands,
-            "repayments": repayments,
-            "issues": issues,
-            "evaluation": eval_res,
-        }
+        customer_header = CustomerProfileHeader(
+            name=customer_doc.get("name") or customer_id,
+            customer_name=customer_doc.get("customer_name") or customer_id,
+            customer_type=customer_doc.get("customer_type") or "Company",
+            customer_group=customer_doc.get("customer_group") or "Commercial",
+            market_segment=customer_doc.get("market_segment") or "Middle Income",
+            territory=customer_doc.get("territory") or "India",
+            industry=customer_doc.get("industry") or "",
+            mobile_no=customer_doc.get("mobile_no") or "",
+            email_id=customer_doc.get("email_id") or "",
+            primary_address=customer_doc.get("primary_address") or "",
+            tax_id=customer_doc.get("tax_id") or "",
+            website=customer_doc.get("website") or "",
+            creation=str(customer_doc.get("creation") or ""),
+        )
+
+        financial_summary = CustomerFinancialSummary(
+            total_sanctioned=total_sanctioned,
+            total_disbursed=total_disbursed,
+            total_outstanding_demand=total_outstanding_demand,
+            total_repaid=total_repaid,
+            total_shortfall=total_shortfall,
+            active_loans_count=len([l for l in loans if l.get("status") in ["Active", "Disbursed"]]),
+            total_loans_count=len(loans),
+        )
+
+        return CustomerFullProfileResponse(
+            customer_id=customer_id,
+            customer=customer_header,
+            financial_summary=financial_summary,
+            loans=loans,
+            schedules=schedules,
+            demands=demands,
+            repayments=repayments,
+            issues=issues,
+            evaluation=eval_res.model_dump(),
+        )
 
 
 customer_service = CustomerService()

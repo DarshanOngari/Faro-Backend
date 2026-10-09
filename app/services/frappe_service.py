@@ -1,6 +1,17 @@
+import logging
 from datetime import datetime, date
 from typing import Any, Dict, List, Optional
+
+from app.core.exceptions import EntityNotFoundError, InvalidParameterError
 from app.integrations.frappe.client import frappe_client
+from app.schemas.loan import (
+    DashboardSummaryResponse,
+    LoanDetailResponse,
+    LoanItem,
+    LoanListResponse,
+)
+
+logger = logging.getLogger("faro.frappe_service")
 
 
 class FrappeService:
@@ -13,10 +24,22 @@ class FrappeService:
         search: Optional[str] = None,
         limit: int = 50,
         offset: int = 0,
-    ) -> Dict[str, Any]:
+    ) -> LoanListResponse:
         """
         Fetch loans from Frappe with optional status filter and client-side or backend search.
+        Returns validated LoanListResponse schema.
         """
+        if limit < 1 or limit > 200:
+            raise InvalidParameterError(
+                detail="Limit must be between 1 and 200",
+                parameter_name="limit",
+            )
+        if offset < 0:
+            raise InvalidParameterError(
+                detail="Offset must be non-negative",
+                parameter_name="offset",
+            )
+
         fields = [
             "name",
             "applicant",
@@ -66,18 +89,33 @@ class FrappeService:
         total_count = len(filtered_loans)
         paginated_loans = filtered_loans[offset : offset + limit]
 
-        return {
-            "total": total_count,
-            "limit": limit,
-            "offset": offset,
-            "items": paginated_loans,
-        }
+        items = [LoanItem.model_validate(l) for l in paginated_loans]
 
-    def get_loan_by_id(self, loan_name: str) -> Dict[str, Any]:
-        """Fetch complete loan details by Frappe document name along with linked records."""
+        return LoanListResponse(
+            total=total_count,
+            limit=limit,
+            offset=offset,
+            items=items,
+        )
+
+    def get_loan_by_id(self, loan_name: str) -> LoanDetailResponse:
+        """
+        Fetch complete loan details by Frappe document name along with linked accounting records.
+        Raises EntityNotFoundError if loan does not exist.
+        """
+        if not loan_name or not loan_name.strip():
+            raise InvalidParameterError(
+                detail="Loan name parameter is required",
+                parameter_name="loan_name",
+            )
+
         loan_doc = self.client.get_doc(doctype="Loan", name=loan_name)
         if not loan_doc:
-            return {}
+            raise EntityNotFoundError(
+                detail=f"Loan '{loan_name}' not found",
+                entity_name="Loan",
+                entity_id=loan_name,
+            )
 
         # Fetch disbursements
         try:
@@ -87,7 +125,8 @@ class FrappeService:
                 fields=["name", "posting_date", "disbursed_amount", "mode_of_payment", "reference_number", "status"],
                 limit_page_length=20,
             )
-        except Exception:
+        except Exception as exc:
+            logger.warning(f"Error fetching disbursements for loan {loan_name}: {exc}")
             disbursements = []
 
         # Fetch repayments
@@ -99,7 +138,8 @@ class FrappeService:
                 order_by="posting_date desc",
                 limit_page_length=20,
             )
-        except Exception:
+        except Exception as exc:
+            logger.warning(f"Error fetching repayments for loan {loan_name}: {exc}")
             repayments = []
 
         # Fetch demands
@@ -111,11 +151,12 @@ class FrappeService:
                 order_by="demand_date desc",
                 limit_page_length=20,
             )
-        except Exception:
+        except Exception as exc:
+            logger.warning(f"Error fetching demands for loan {loan_name}: {exc}")
             demands = []
 
         # Fetch repayment schedule
-        repayment_schedule_entries = []
+        repayment_schedule_entries: List[Dict[str, Any]] = []
         try:
             schedules = self.client.get_list(
                 doctype="Loan Repayment Schedule",
@@ -159,7 +200,8 @@ class FrappeService:
                         entry["status"] = "Raised"
                     else:
                         entry["status"] = "Pending"
-        except Exception:
+        except Exception as exc:
+            logger.warning(f"Error fetching schedule for loan {loan_name}: {exc}")
             repayment_schedule_entries = []
 
         loan_doc["disbursements"] = disbursements
@@ -167,11 +209,12 @@ class FrappeService:
         loan_doc["demands"] = demands
         loan_doc["repayment_schedule"] = repayment_schedule_entries
 
-        return loan_doc
+        return LoanDetailResponse.model_validate(loan_doc)
 
-    def get_dashboard_summary(self) -> Dict[str, Any]:
+    def get_dashboard_summary(self) -> DashboardSummaryResponse:
         """
         Roll up portfolio metrics from real Frappe Loan data.
+        Returns validated DashboardSummaryResponse.
         """
         fields = [
             "name",
@@ -204,16 +247,18 @@ class FrappeService:
 
         unique_borrowers = {l.get("applicant") for l in loans if l.get("applicant")}
 
-        return {
-            "total_aum": total_disbursed,
-            "total_sanctioned": total_sanctioned,
-            "total_loans_count": total_loans,
-            "active_loans_count": len(active_loans),
-            "sanctioned_loans_count": len(sanctioned_loans),
-            "at_risk_count": len(at_risk_loans),
-            "total_borrowers_count": len(unique_borrowers),
-            "recent_loans": loans[:5],
-        }
+        recent_loan_models = [LoanItem.model_validate(l) for l in loans[:5]]
+
+        return DashboardSummaryResponse(
+            total_aum=total_disbursed,
+            total_sanctioned=total_sanctioned,
+            total_loans_count=total_loans,
+            active_loans_count=len(active_loans),
+            sanctioned_loans_count=len(sanctioned_loans),
+            at_risk_count=len(at_risk_loans),
+            total_borrowers_count=len(unique_borrowers),
+            recent_loans=recent_loan_models,
+        )
 
 
 frappe_service = FrappeService()
