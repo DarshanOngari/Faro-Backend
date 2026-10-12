@@ -1,5 +1,5 @@
 from datetime import datetime, date
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 import math
 
 from app.core.scoring_config import (
@@ -7,7 +7,15 @@ from app.core.scoring_config import (
     PRIORITY_WEIGHTS,
     URGENCY_LEVELS,
     SIGNAL_RULES,
-    SignalRule,
+)
+from app.schemas.signal import (
+    CustomerEvaluationResult,
+    FamilyScores,
+    PortfolioValuePercentiles,
+    PrimaryLoanSummary,
+    RecommendedAction,
+    ConversationGuidance,
+    SignalItem,
 )
 
 
@@ -20,7 +28,6 @@ def _parse_date(date_val: Any) -> Optional[date]:
     if isinstance(date_val, date):
         return date_val
     if isinstance(date_val, str):
-        # Format can be '2026-09-29' or '2026-09-29 14:30:00'
         clean_str = date_val.strip().split(" ")[0]
         try:
             return datetime.strptime(clean_str, "%Y-%m-%d").date()
@@ -29,28 +36,30 @@ def _parse_date(date_val: Any) -> Optional[date]:
     return None
 
 
-def calculate_portfolio_value_percentiles(customers_exposure: Dict[str, float]) -> Dict[str, float]:
+def calculate_portfolio_value_percentiles(
+    customers_exposure: Dict[str, float]
+) -> PortfolioValuePercentiles:
     """
     Given a mapping of customer_id -> total_exposure, compute p60 and p90 percentile thresholds.
     """
     if not customers_exposure:
-        return {"p60": 0.0, "p90": 0.0, "max": 0.0, "min": 0.0}
+        return PortfolioValuePercentiles(p60=0.0, p90=0.0, max=0.0, min=0.0)
 
     values = sorted(list(customers_exposure.values()))
     n = len(values)
     if n == 0:
-        return {"p60": 0.0, "p90": 0.0, "max": 0.0, "min": 0.0}
+        return PortfolioValuePercentiles(p60=0.0, p90=0.0, max=0.0, min=0.0)
 
     def get_percentile(p: float) -> float:
         idx = int(math.ceil(p * n)) - 1
         return values[max(0, min(idx, n - 1))]
 
-    return {
-        "p60": get_percentile(0.60),
-        "p90": get_percentile(0.90),
-        "max": values[-1],
-        "min": values[0],
-    }
+    return PortfolioValuePercentiles(
+        p60=get_percentile(0.60),
+        p90=get_percentile(0.90),
+        max=values[-1],
+        min=values[0],
+    )
 
 
 def evaluate_customer(
@@ -59,12 +68,12 @@ def evaluate_customer(
     repayment_schedules: List[Dict[str, Any]],
     demands: List[Dict[str, Any]],
     issues: List[Dict[str, Any]],
-    portfolio_value_percentiles: Optional[Dict[str, float]] = None,
+    portfolio_value_percentiles: Optional[Union[Dict[str, float], PortfolioValuePercentiles]] = None,
     as_of_date: Optional[date] = None,
-) -> Dict[str, Any]:
+) -> CustomerEvaluationResult:
     """
     Deterministic evaluation of a customer's portfolio health and RM prioritization.
-    Returns WHO/WHY/WHAT structured dictionary.
+    Returns structured CustomerEvaluationResult (WHO/WHY/WHAT).
     """
     today = as_of_date or date.today()
     customer_id = customer.get("name") or customer.get("customer_name") or "Unknown"
@@ -73,8 +82,8 @@ def evaluate_customer(
     # ─────────────────────────────────────────────────────────────
     # 1. REPAYMENT SIGNALS
     # ─────────────────────────────────────────────────────────────
-    repayment_signals: List[Dict[str, Any]] = []
-    
+    repayment_signals: List[SignalItem] = []
+
     # 1a. DPD (use Loan.days_past_due — maximum across active loans)
     max_dpd = 0
     dpd_loan = ""
@@ -85,20 +94,21 @@ def evaluate_customer(
             dpd_loan = loan.get("name", "")
 
     if max_dpd > 0:
-        # Match DPD rule
         for rule in SIGNAL_RULES:
             if rule.signal_type == "DPD" and rule.threshold_min <= max_dpd <= rule.threshold_max:
-                repayment_signals.append({
-                    "type": "DPD",
-                    "severity": rule.severity,
-                    "score": rule.score,
-                    "family": rule.family,
-                    "summary": rule.summary_template.format(dpd=max_dpd),
-                    "evidence": {
-                        "days_past_due": max_dpd,
-                        "loan": dpd_loan,
-                    }
-                })
+                repayment_signals.append(
+                    SignalItem(
+                        type="DPD",
+                        severity=rule.severity,
+                        score=rule.score,
+                        family=rule.family,
+                        summary=rule.summary_template.format(dpd=max_dpd),
+                        evidence={
+                            "days_past_due": max_dpd,
+                            "loan": dpd_loan,
+                        },
+                    )
+                )
                 break
 
     # 1b. Installments Overdue (from schedules or loans)
@@ -113,17 +123,19 @@ def evaluate_customer(
     if max_installments_overdue >= 2:
         for rule in SIGNAL_RULES:
             if rule.signal_type == "INSTALLMENTS_OVERDUE" and rule.threshold_min <= max_installments_overdue <= rule.threshold_max:
-                repayment_signals.append({
-                    "type": "INSTALLMENTS_OVERDUE",
-                    "severity": rule.severity,
-                    "score": rule.score,
-                    "family": rule.family,
-                    "summary": rule.summary_template.format(count=max_installments_overdue),
-                    "evidence": {
-                        "installments_overdue": max_installments_overdue,
-                        "schedule": overdue_schedule,
-                    }
-                })
+                repayment_signals.append(
+                    SignalItem(
+                        type="INSTALLMENTS_OVERDUE",
+                        severity=rule.severity,
+                        score=rule.score,
+                        family=rule.family,
+                        summary=rule.summary_template.format(count=max_installments_overdue),
+                        evidence={
+                            "installments_overdue": max_installments_overdue,
+                            "schedule": overdue_schedule,
+                        },
+                    )
+                )
                 break
 
     # 1c. Outstanding Demands
@@ -141,41 +153,45 @@ def evaluate_customer(
     if total_demand_outstanding > 0:
         for rule in SIGNAL_RULES:
             if rule.signal_type == "OUTSTANDING_DEMAND":
-                repayment_signals.append({
-                    "type": "OUTSTANDING_DEMAND",
-                    "severity": rule.severity,
-                    "score": rule.score,
-                    "family": rule.family,
-                    "summary": rule.summary_template.format(amount=f"{total_demand_outstanding:,.2f}"),
-                    "evidence": {
-                        "total_outstanding_demand": total_demand_outstanding,
-                        "demand_count": len(demands),
-                    }
-                })
+                repayment_signals.append(
+                    SignalItem(
+                        type="OUTSTANDING_DEMAND",
+                        severity=rule.severity,
+                        score=rule.score,
+                        family=rule.family,
+                        summary=rule.summary_template.format(amount=f"{total_demand_outstanding:,.2f}"),
+                        evidence={
+                            "total_outstanding_demand": total_demand_outstanding,
+                            "demand_count": len(demands),
+                        },
+                    )
+                )
                 break
 
     if max_demand_age_days > 30:
         for rule in SIGNAL_RULES:
             if rule.signal_type == "DEMAND_AGE" and rule.threshold_min <= max_demand_age_days <= rule.threshold_max:
-                repayment_signals.append({
-                    "type": "DEMAND_AGE",
-                    "severity": rule.severity,
-                    "score": rule.score,
-                    "family": rule.family,
-                    "summary": rule.summary_template.format(days=max_demand_age_days),
-                    "evidence": {
-                        "oldest_demand_age_days": max_demand_age_days,
-                    }
-                })
+                repayment_signals.append(
+                    SignalItem(
+                        type="DEMAND_AGE",
+                        severity=rule.severity,
+                        score=rule.score,
+                        family=rule.family,
+                        summary=rule.summary_template.format(days=max_demand_age_days),
+                        evidence={
+                            "oldest_demand_age_days": max_demand_age_days,
+                        },
+                    )
+                )
                 break
 
-    repayment_raw_score = sum(s["score"] for s in repayment_signals)
+    repayment_raw_score = sum(s.score for s in repayment_signals)
     repayment_family_score = min(repayment_raw_score, FAMILY_CAPS["REPAYMENT"])
 
     # ─────────────────────────────────────────────────────────────
     # 2. LOAN HEALTH SIGNALS
     # ─────────────────────────────────────────────────────────────
-    loan_health_signals: List[Dict[str, Any]] = []
+    loan_health_signals: List[SignalItem] = []
 
     # 2a. NPA
     has_npa = any((l.get("is_npa") == 1 or l.get("manual_npa") == 1) for l in loans)
@@ -183,16 +199,18 @@ def evaluate_customer(
     if has_npa:
         for rule in SIGNAL_RULES:
             if rule.signal_type == "NPA":
-                loan_health_signals.append({
-                    "type": "NPA",
-                    "severity": rule.severity,
-                    "score": rule.score,
-                    "family": rule.family,
-                    "summary": rule.summary_template,
-                    "evidence": {
-                        "npa_loans": npa_loans,
-                    }
-                })
+                loan_health_signals.append(
+                    SignalItem(
+                        type="NPA",
+                        severity=rule.severity,
+                        score=rule.score,
+                        family=rule.family,
+                        summary=rule.summary_template,
+                        evidence={
+                            "npa_loans": npa_loans,
+                        },
+                    )
+                )
                 break
 
     # 2b. Restructuring
@@ -200,16 +218,18 @@ def evaluate_customer(
     if total_restructures >= 1:
         for rule in SIGNAL_RULES:
             if rule.signal_type == "RESTRUCTURED" and rule.threshold_min <= total_restructures <= rule.threshold_max:
-                loan_health_signals.append({
-                    "type": "RESTRUCTURED",
-                    "severity": rule.severity,
-                    "score": rule.score,
-                    "family": rule.family,
-                    "summary": rule.summary_template.format(count=total_restructures),
-                    "evidence": {
-                        "restructure_count": total_restructures,
-                    }
-                })
+                loan_health_signals.append(
+                    SignalItem(
+                        type="RESTRUCTURED",
+                        severity=rule.severity,
+                        score=rule.score,
+                        family=rule.family,
+                        summary=rule.summary_template.format(count=total_restructures),
+                        evidence={
+                            "restructure_count": total_restructures,
+                        },
+                    )
+                )
                 break
 
     # 2c. Written Off
@@ -218,65 +238,68 @@ def evaluate_customer(
     if has_written_off:
         for rule in SIGNAL_RULES:
             if rule.signal_type == "WRITTEN_OFF":
-                loan_health_signals.append({
-                    "type": "WRITTEN_OFF",
-                    "severity": rule.severity,
-                    "score": rule.score,
-                    "family": rule.family,
-                    "summary": rule.summary_template,
-                    "evidence": {
-                        "written_off_loans": written_off_loans,
-                    }
-                })
+                loan_health_signals.append(
+                    SignalItem(
+                        type="WRITTEN_OFF",
+                        severity=rule.severity,
+                        score=rule.score,
+                        family=rule.family,
+                        summary=rule.summary_template,
+                        evidence={
+                            "written_off_loans": written_off_loans,
+                        },
+                    )
+                )
                 break
 
-    loan_health_raw_score = sum(s["score"] for s in loan_health_signals)
+    loan_health_raw_score = sum(s.score for s in loan_health_signals)
     loan_health_family_score = min(loan_health_raw_score, FAMILY_CAPS["LOAN_HEALTH"])
 
     # ─────────────────────────────────────────────────────────────
     # 3. SERVICE SIGNALS
     # ─────────────────────────────────────────────────────────────
-    service_signals: List[Dict[str, Any]] = []
+    service_signals: List[SignalItem] = []
     open_issues = [
         i for i in issues
         if str(i.get("status", "")).lower() in ["open", "replied"]
     ]
 
     if open_issues:
-        # Unresolved issue exists
         for rule in SIGNAL_RULES:
             if rule.signal_type == "UNRESOLVED_ISSUE":
-                service_signals.append({
-                    "type": "UNRESOLVED_ISSUE",
-                    "severity": rule.severity,
-                    "score": rule.score,
-                    "family": rule.family,
-                    "summary": rule.summary_template.format(count=len(open_issues)),
-                    "evidence": {
-                        "open_issue_count": len(open_issues),
-                        "issues": [{"name": i.get("name"), "subject": i.get("subject"), "status": i.get("status")} for i in open_issues],
-                    }
-                })
+                service_signals.append(
+                    SignalItem(
+                        type="UNRESOLVED_ISSUE",
+                        severity=rule.severity,
+                        score=rule.score,
+                        family=rule.family,
+                        summary=rule.summary_template.format(count=len(open_issues)),
+                        evidence={
+                            "open_issue_count": len(open_issues),
+                            "issues": [{"name": i.get("name"), "subject": i.get("subject"), "status": i.get("status")} for i in open_issues],
+                        },
+                    )
+                )
                 break
 
-        # High priority issue
         high_pri_issues = [i for i in open_issues if str(i.get("priority", "")).lower() == "high"]
         if high_pri_issues:
             for rule in SIGNAL_RULES:
                 if rule.signal_type == "HIGH_PRIORITY_ISSUE":
-                    service_signals.append({
-                        "type": "HIGH_PRIORITY_ISSUE",
-                        "severity": rule.severity,
-                        "score": rule.score,
-                        "family": rule.family,
-                        "summary": rule.summary_template.format(subject=high_pri_issues[0].get("subject") or "Issue pending"),
-                        "evidence": {
-                            "high_priority_issues": [i.get("name") for i in high_pri_issues],
-                        }
-                    })
+                    service_signals.append(
+                        SignalItem(
+                            type="HIGH_PRIORITY_ISSUE",
+                            severity=rule.severity,
+                            score=rule.score,
+                            family=rule.family,
+                            summary=rule.summary_template.format(subject=high_pri_issues[0].get("subject") or "Issue pending"),
+                            evidence={
+                                "high_priority_issues": [i.get("name") for i in high_pri_issues],
+                            },
+                        )
+                    )
                     break
 
-        # Issue age
         oldest_issue_days = 0
         for iss in open_issues:
             op_date = _parse_date(iss.get("opening_date"))
@@ -288,29 +311,28 @@ def evaluate_customer(
         if oldest_issue_days >= 7:
             for rule in SIGNAL_RULES:
                 if rule.signal_type == "ISSUE_AGE" and rule.threshold_min <= oldest_issue_days <= rule.threshold_max:
-                    service_signals.append({
-                        "type": "ISSUE_AGE",
-                        "severity": rule.severity,
-                        "score": rule.score,
-                        "family": rule.family,
-                        "summary": rule.summary_template.format(days=oldest_issue_days),
-                        "evidence": {
-                            "oldest_issue_age_days": oldest_issue_days,
-                        }
-                    })
+                    service_signals.append(
+                        SignalItem(
+                            type="ISSUE_AGE",
+                            severity=rule.severity,
+                            score=rule.score,
+                            family=rule.family,
+                            summary=rule.summary_template.format(days=oldest_issue_days),
+                            evidence={
+                                "oldest_issue_age_days": oldest_issue_days,
+                            },
+                        )
+                    )
                     break
 
-    service_raw_score = sum(s["score"] for s in service_signals)
+    service_raw_score = sum(s.score for s in service_signals)
     service_family_score = min(service_raw_score, FAMILY_CAPS["SERVICE"])
 
     # ─────────────────────────────────────────────────────────────
     # 4. SIGNAL SCORE CALCULATION (0-100)
     # ─────────────────────────────────────────────────────────────
     raw_signal_total = repayment_family_score + loan_health_family_score + service_family_score
-    # Max possible raw is 40 + 40 + 25 = 105
     signal_score = min(100, round((raw_signal_total / 105.0) * 100))
-
-    # All active signals combined
     all_signals = repayment_signals + loan_health_signals + service_signals
 
     # ─────────────────────────────────────────────────────────────
@@ -327,22 +349,17 @@ def evaluate_customer(
         max_val = portfolio_value_percentiles.get("max", p90)
 
         if total_exposure >= p90:
-            # Top 10%: 80 - 100
             diff = max_val - p90
             ratio = (total_exposure - p90) / diff if diff > 0 else 1.0
             value_score = round(80 + 20 * min(1.0, ratio))
         elif total_exposure >= p60:
-            # Next 30%: 40 - 79
             diff = p90 - p60
             ratio = (total_exposure - p60) / diff if diff > 0 else 0.5
             value_score = round(40 + 39 * min(1.0, ratio))
         else:
-            # Bottom 60%: 10 - 39
             ratio = total_exposure / p60 if p60 > 0 else 0.2
             value_score = round(10 + 29 * min(1.0, ratio))
     else:
-        # Fallback relative scale if percentiles are not provided
-        # Base scale where ₹50L+ is high value
         value_score = min(100, max(15, round((total_exposure / 5000000.0) * 100)))
 
     # ─────────────────────────────────────────────────────────────
@@ -350,7 +367,7 @@ def evaluate_customer(
     # ─────────────────────────────────────────────────────────────
     if has_npa or max_dpd > 60:
         urgency_level = "IMMEDIATE"
-    elif max_dpd >= 30 or any(s["type"] == "HIGH_PRIORITY_ISSUE" for s in service_signals):
+    elif max_dpd >= 30 or any(s.type == "HIGH_PRIORITY_ISSUE" for s in service_signals):
         urgency_level = "HIGH"
     elif max_dpd >= 1 or total_demand_outstanding > 0:
         urgency_level = "NORMAL"
@@ -381,10 +398,7 @@ def evaluate_customer(
     else:
         risk_level = "Low Risk"
 
-    # Health score (inverse of risk/signal severity, capped 0-100)
     health_score = max(10, 100 - signal_score)
-
-    # Primary loan / reference
     primary_loan = loans[0] if loans else {}
 
     # ─────────────────────────────────────────────────────────────
@@ -418,7 +432,7 @@ def evaluate_customer(
             f"that is currently {max_dpd} days past due. I wanted to check if there were any technical issues during auto-debit or if we can assist today.\""
         )
         talking_points = [
-            f"Verify if auto-debit / NACH clearance failed due to timing or technical issues.",
+            "Verify if auto-debit / NACH clearance failed due to timing or technical issues.",
             f"Highlight current outstanding demand of ₹{total_demand_outstanding:,.2f} before standard credit reporting cycles.",
             "Offer direct digital payment link or RTGS coordinates for instant credit.",
             "Check if aligning future EMI due dates with customer invoice cycles would prevent future delays."
@@ -458,50 +472,62 @@ def evaluate_customer(
         offer_to_lead_with = "Preferred rate review or top-up pre-qualification."
         avoid = "Do not pitch irrelevant products without understanding current quarterly requirements."
 
-    return {
-        "customer_id": customer_id,
-        "customer_name": customer_name,
-        "customer_type": customer.get("customer_type") or "Company",
-        "customer_group": customer.get("customer_group") or "Commercial",
-        "territory": customer.get("territory") or "India",
-        "market_segment": customer.get("market_segment") or "Middle Income",
-        "industry": customer.get("industry") or "",
-        "priority_score": priority_score,
-        "signal_score": signal_score,
-        "value_score": value_score,
-        "urgency_score": urgency_score,
-        "health_score": health_score,
-        "risk_level": risk_level,
-        "urgency_level": urgency_level,
-        "signals": all_signals,
-        "signals_count": len(all_signals),
-        "primary_signal": all_signals[0]["summary"] if all_signals else "All facilities regular and current",
-        "total_exposure": total_exposure,
-        "loan_count": len(loans),
-        "primary_loan": {
-            "name": primary_loan.get("name"),
-            "loan_product": primary_loan.get("loan_product"),
-            "disbursed_amount": primary_loan.get("disbursed_amount") or 0.0,
-            "loan_amount": primary_loan.get("loan_amount") or 0.0,
-            "status": primary_loan.get("status"),
-            "days_past_due": primary_loan.get("days_past_due") or 0,
-            "is_npa": primary_loan.get("is_npa") or 0,
-        } if primary_loan else None,
-        "family_scores": {
-            "repayment": repayment_family_score,
-            "loan_health": loan_health_family_score,
-            "service": service_family_score,
-            "caps": FAMILY_CAPS,
-        },
-        "recommended_action": {
-            "action_type": action_type,
-            "label": action_label,
-            "timeframe": timeframe,
-        },
-        "conversation_guidance": {
-            "suggested_opener": suggested_opener,
-            "talking_points": talking_points,
-            "offer_to_lead_with": offer_to_lead_with,
-            "avoid": avoid,
-        }
-    }
+    primary_loan_summary = (
+        PrimaryLoanSummary(
+            name=primary_loan.get("name"),
+            loan_product=primary_loan.get("loan_product"),
+            disbursed_amount=float(primary_loan.get("disbursed_amount") or 0.0),
+            loan_amount=float(primary_loan.get("loan_amount") or 0.0),
+            status=primary_loan.get("status"),
+            days_past_due=primary_loan.get("days_past_due") or 0,
+            is_npa=primary_loan.get("is_npa") or 0,
+        )
+        if primary_loan
+        else None
+    )
+
+    family_scores_obj = FamilyScores(
+        repayment=repayment_family_score,
+        loan_health=loan_health_family_score,
+        service=service_family_score,
+        caps=FAMILY_CAPS,
+    )
+
+    recommended_action_obj = RecommendedAction(
+        action_type=action_type,
+        label=action_label,
+        timeframe=timeframe,
+    )
+
+    guidance_obj = ConversationGuidance(
+        suggested_opener=suggested_opener,
+        talking_points=talking_points,
+        offer_to_lead_with=offer_to_lead_with,
+        avoid=avoid,
+    )
+
+    return CustomerEvaluationResult(
+        customer_id=customer_id,
+        customer_name=customer_name,
+        customer_type=customer.get("customer_type") or "Company",
+        customer_group=customer.get("customer_group") or "Commercial",
+        territory=customer.get("territory") or "India",
+        market_segment=customer.get("market_segment") or "Middle Income",
+        industry=customer.get("industry") or "",
+        priority_score=priority_score,
+        signal_score=signal_score,
+        value_score=value_score,
+        urgency_score=urgency_score,
+        health_score=health_score,
+        risk_level=risk_level,
+        urgency_level=urgency_level,
+        signals=all_signals,
+        signals_count=len(all_signals),
+        primary_signal=all_signals[0].summary if all_signals else "All facilities regular and current",
+        total_exposure=total_exposure,
+        loan_count=len(loans),
+        primary_loan=primary_loan_summary,
+        family_scores=family_scores_obj,
+        recommended_action=recommended_action_obj,
+        conversation_guidance=guidance_obj,
+    )

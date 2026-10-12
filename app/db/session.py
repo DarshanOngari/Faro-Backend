@@ -1,8 +1,9 @@
-from typing import Generator, Optional
+from typing import Any, Dict, Generator, Optional
 from sqlalchemy import create_engine, text, Engine
 from sqlalchemy.orm import sessionmaker, Session
 
 from app.core.config import settings
+from app.core.exceptions import DatabaseConnectionError
 
 _engine: Optional[Engine] = None
 _SessionLocal: Optional[sessionmaker] = None
@@ -45,20 +46,26 @@ def get_session_factory() -> Optional[sessionmaker]:
 def SessionLocal() -> Session:
     factory = get_session_factory()
     if factory is None:
-        raise RuntimeError("Database session factory is not configured. DATABASE_URL is not set.")
+        raise DatabaseConnectionError(
+            detail="Database connection unavailable",
+            internal_detail="Database session factory is not configured. DATABASE_URL is not set.",
+        )
     return factory()
 
 
 def get_db() -> Generator[Session, None, None]:
-    """FastAPI dependency for obtaining a database session."""
+    """FastAPI dependency for obtaining a database session with automated rollback on failure."""
     db = SessionLocal()
     try:
         yield db
+    except Exception:
+        db.rollback()
+        raise
     finally:
         db.close()
 
 
-def check_db_connection() -> dict:
+def check_db_connection() -> Dict[str, Any]:
     """Perform a lightweight database connectivity check (SELECT 1)."""
     engine = get_engine()
     if engine is None:
