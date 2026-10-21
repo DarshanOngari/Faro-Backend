@@ -5,6 +5,7 @@ from app.schemas.customer import (
     CustomerFullProfileResponse,
     CustomerQuickViewResponse,
     PriorityQueueResponse,
+    LLMInsight,
 )
 from app.services.customer_service import customer_service
 
@@ -33,21 +34,42 @@ def get_priority_queue(
 @router.get("/{customer_id}/quick-view", response_model=CustomerQuickViewResponse)
 def get_customer_quick_view(
     customer_id: str,
+    include_ai: bool = Query(default=True, description="Whether to include LLM insights synchronously"),
 ) -> CustomerQuickViewResponse:
     """
     Returns WHO / WHY / WHAT structured payload for the customer slide-over Quick View drawer.
-    Includes active signals, health metrics, recommended action, and conversation guidance.
+    When include_ai=False, returns customer profile details immediately without waiting for LLM generation.
     """
-    return customer_service.get_customer_quick_view(customer_id=customer_id)
+    return customer_service.get_customer_quick_view(customer_id=customer_id, include_ai=include_ai)
+
+
+@router.get("/{customer_id}/quick-view/ai-insights", response_model=LLMInsight)
+def get_customer_quick_view_ai_insights(
+    customer_id: str,
+) -> LLMInsight:
+    """
+    Returns LLM-generated risk reasons for the customer slide-over Quick View drawer asynchronously.
+    """
+    return customer_service.get_customer_quick_view_ai_insights(customer_id=customer_id)
 
 
 @router.get("/{customer_id}/profile", response_model=CustomerFullProfileResponse)
 def get_customer_profile(
     customer_id: str,
+    include_ai: bool = Query(default=True, description="Whether to include LLM insights synchronously"),
 ) -> CustomerFullProfileResponse:
     """
     Returns comprehensive customer profile for the dedicated Full Profile Page.
-    Includes customer profile, active and closed loans, repayment history ledger,
-    dues & demands schedule, service grievances, and AI Copilot guidance.
+    When include_ai=False, returns customer details immediately without waiting for LLM generation.
     """
-    return customer_service.get_customer_full_profile(customer_id=customer_id)
+    return customer_service.get_customer_full_profile(customer_id=customer_id, include_ai=include_ai)
+
+
+@router.get("/{customer_id}/profile/ai-insights", response_model=LLMInsight)
+def get_customer_profile_ai_insights(
+    customer_id: str,
+) -> LLMInsight:
+    """
+    Returns LLM-generated risk reasons and recommended actions for the Customer Profile Page asynchronously.
+    """
+    return customer_service.get_customer_full_profile_ai_insights(customer_id=customer_id)

@@ -17,11 +17,13 @@ from app.schemas.customer import (
     PriorityCustomerItem,
     PriorityQueueResponse,
     SummaryKPIs,
+    LLMInsight,
 )
 from app.services.signal_engine import (
     calculate_portfolio_value_percentiles,
     evaluate_customer,
 )
+from app.llm import llm_service
 
 logger = logging.getLogger("faro.customer_service")
 
@@ -265,10 +267,10 @@ class CustomerService:
             items=items,
         )
 
-    def get_customer_quick_view(self, customer_id: str) -> CustomerQuickViewResponse:
+    def _get_customer_eval_data(self, customer_id: str):
         """
-        Returns full WHO / WHY / WHAT payload for a single customer drawer.
-        Raises EntityNotFoundError if customer does not exist.
+        Internal helper to fetch customer docs, loans, schedules, demands, and issues,
+        then run the Signal Engine evaluation.
         """
         if not customer_id or not customer_id.strip():
             raise InvalidParameterError(
@@ -382,6 +384,15 @@ class CustomerService:
             issues=issues,
         )
 
+        return eval_res, loans, issues
+
+    def get_customer_quick_view(self, customer_id: str, include_ai: bool = True) -> CustomerQuickViewResponse:
+        """
+        Returns full WHO / WHY / WHAT payload for a single customer drawer.
+        When include_ai=False, skips LLM calls and returns immediately (< 20ms).
+        """
+        eval_res, loans, issues = self._get_customer_eval_data(customer_id)
+
         who_obj = CustomerQuickViewWho(
             customer_name=eval_res.customer_name,
             customer_type=eval_res.customer_type,
@@ -421,17 +432,33 @@ class CustomerService:
             urgency_level=eval_res.urgency_level,
         )
 
+        # 6. Optional LLM Risk Reasons
+        llm_insight = None
+        if include_ai:
+            llm_insight = llm_service.get_quick_view_insight(eval_res)
+            why_obj.risk_reasons = llm_insight.risk_reasons
+
         return CustomerQuickViewResponse(
             customer_id=customer_id,
             who=who_obj,
             why=why_obj,
             what=what_obj,
             scores=scores_obj,
+            llm=llm_insight,
         )
 
-    def get_customer_full_profile(self, customer_id: str) -> CustomerFullProfileResponse:
+    def get_customer_quick_view_ai_insights(self, customer_id: str) -> LLMInsight:
+        """
+        Independently generates LLM-powered risk reasons for a customer.
+        Used by the frontend to asynchronously load AI insight cards without blocking the drawer UI.
+        """
+        eval_res, _, _ = self._get_customer_eval_data(customer_id)
+        return llm_service.get_quick_view_insight(eval_res)
+
+    def get_customer_full_profile(self, customer_id: str, include_ai: bool = True) -> CustomerFullProfileResponse:
         """
         Returns complete customer dossier for the dedicated Full Profile Page.
+        When include_ai=False, skips LLM generation and returns immediately.
         Raises EntityNotFoundError if customer does not exist.
         """
         if not customer_id or not customer_id.strip():
@@ -604,6 +631,11 @@ class CustomerService:
             total_loans_count=len(loans),
         )
 
+        # 7. Optional LLM Profile Insights (Risk Reasons + Recommended Actions)
+        llm_insight = None
+        if include_ai:
+            llm_insight = llm_service.get_profile_insight(eval_res)
+
         return CustomerFullProfileResponse(
             customer_id=customer_id,
             customer=customer_header,
@@ -614,7 +646,16 @@ class CustomerService:
             repayments=repayments,
             issues=issues,
             evaluation=eval_res.model_dump(),
+            llm=llm_insight,
         )
+
+    def get_customer_full_profile_ai_insights(self, customer_id: str) -> LLMInsight:
+        """
+        Independently generates LLM-powered risk reasons and recommended actions for a customer profile.
+        Used by the frontend to asynchronously load AI insight cards without blocking the profile page UI.
+        """
+        eval_res, _, _ = self._get_customer_eval_data(customer_id)
+        return llm_service.get_profile_insight(eval_res)
 
 
 customer_service = CustomerService()

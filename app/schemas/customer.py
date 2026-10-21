@@ -121,6 +121,16 @@ class CustomerQuickViewWho(BaseModel):
     model_config = ConfigDict(extra="allow")
 
 
+class LLMInsight(BaseModel):
+    """Structured LLM-generated explanations and next-best-actions."""
+    risk_reasons: List[str] = Field(default_factory=list)
+    recommended_actions: List[str] = Field(default_factory=list)
+    signals_addressed: int = 0
+    fallback_used: bool = False
+
+    model_config = ConfigDict(extra="allow")
+
+
 class CustomerQuickViewWhy(BaseModel):
     """WHY section for Quick View drawer."""
     signals: List[SignalItem] = Field(default_factory=list)
@@ -131,6 +141,7 @@ class CustomerQuickViewWhy(BaseModel):
     risk_level: str
     family_scores: FamilyScores
     issues: List[Dict[str, Any]] = Field(default_factory=list)
+    risk_reasons: List[str] = Field(default_factory=list)
 
     model_config = ConfigDict(extra="allow")
 
@@ -159,8 +170,9 @@ class CustomerQuickViewResponse(BaseModel):
     customer_id: str
     who: CustomerQuickViewWho
     why: CustomerQuickViewWhy
-    what: CustomerQuickViewWhat
+    what: Optional[CustomerQuickViewWhat] = None
     scores: CustomerQuickViewScores
+    llm: Optional[LLMInsight] = None
 
     model_config = ConfigDict(extra="allow")
 
@@ -210,5 +222,6 @@ class CustomerFullProfileResponse(BaseModel):
     repayments: List[Dict[str, Any]] = Field(default_factory=list)
     issues: List[Dict[str, Any]] = Field(default_factory=list)
     evaluation: Dict[str, Any]
+    llm: Optional[LLMInsight] = None
 
     model_config = ConfigDict(extra="allow")
