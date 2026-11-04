@@ -45,7 +45,7 @@ jobs:
           pip check
 
 
-  # =====================================
+   # =====================================
   # CD - CONTINUOUS DEPLOYMENT
   # =====================================
 
@@ -55,12 +55,16 @@ jobs:
     runs-on: [self-hosted, Linux, X64, faro-backend]
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: deployment
+          token: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Update production code
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd /home/ubuntu/Faro/Faro-Backend
-          git -c http.extraheader="AUTHORIZATION: Bearer $GH_TOKEN" fetch origin main
           git reset --hard "$GITHUB_SHA"
 
       - name: Install dependencies
@@ -83,8 +87,6 @@ jobs:
               echo "Backend API is responding."
               exit 0
             fi
-
-            echo "Waiting for backend..."
             sleep 3
           done
 
