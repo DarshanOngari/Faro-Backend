@@ -17,11 +17,14 @@ from app.schemas.customer import (
     PriorityCustomerItem,
     PriorityQueueResponse,
     SummaryKPIs,
+    LLMInsight,
 )
 from app.services.signal_engine import (
     calculate_portfolio_value_percentiles,
     evaluate_customer,
 )
+from app.llm import llm_service
+from app.services.frappe_service import frappe_service
 
 logger = logging.getLogger("faro.customer_service")
 
@@ -75,6 +78,12 @@ class CustomerService:
             limit_page_length=500,
             order_by="creation desc",
         )
+
+        product_map = frappe_service.get_loan_product_map()
+        for loan in loans:
+            raw_prod = loan.get("loan_product")
+            if raw_prod:
+                loan["loan_product"] = product_map.get(raw_prod, raw_prod)
 
         # 2. Group loans by applicant (Customer)
         loans_by_customer: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -265,10 +274,159 @@ class CustomerService:
             items=items,
         )
 
-    def get_customer_quick_view(self, customer_id: str) -> CustomerQuickViewResponse:
+    def _get_customer_contact_and_address(
+        self, customer_name: str, customer_doc: Dict[str, Any]
+    ) -> Dict[str, str]:
         """
-        Returns full WHO / WHY / WHAT payload for a single customer drawer.
-        Raises EntityNotFoundError if customer does not exist.
+        Fetch registered physical address, registered email, and registered phone from Frappe.
+        Checks Customer doc fields, customer_primary_address/contact, linked Address/Contact via Dynamic Link.
+        """
+        import re
+
+        email_id = str(customer_doc.get("email_id") or "").strip()
+        mobile_no = str(customer_doc.get("mobile_no") or "").strip()
+        primary_address = str(customer_doc.get("primary_address") or "").strip()
+
+        # Clean HTML from primary_address if present
+        if primary_address and ("<" in primary_address or "\n" in primary_address):
+            cleaned_addr = re.sub(r"<[^>]+>", ", ", primary_address)
+            primary_address = ", ".join(
+                [part.strip() for part in cleaned_addr.split(",") if part.strip()]
+            )
+
+        # 1. Check Address if primary_address is missing
+        if not primary_address:
+            addr_doc = None
+            if customer_doc.get("customer_primary_address"):
+                try:
+                    addr_doc = self.client.get_doc(
+                        "Address", customer_doc["customer_primary_address"]
+                    )
+                except Exception as exc:
+                    logger.debug(f"Error fetching Address by customer_primary_address: {exc}")
+
+            if not addr_doc:
+                for candidate in [customer_name, customer_doc.get("customer_name")]:
+                    if not candidate:
+                        continue
+                    try:
+                        addrs = self.client.get_list(
+                            doctype="Address",
+                            filters={"address_title": candidate},
+                            fields=[
+                                "name",
+                                "address_line1",
+                                "address_line2",
+                                "city",
+                                "state",
+                                "pincode",
+                                "country",
+                                "email_id",
+                                "phone",
+                            ],
+                            limit_page_length=1,
+                        )
+                        if addrs:
+                            addr_doc = addrs[0]
+                            break
+                    except Exception as exc:
+                        logger.debug(f"Error fetching Address by title {candidate}: {exc}")
+
+            if not addr_doc:
+                try:
+                    dyn = self.client.get_list(
+                        doctype="Dynamic Link",
+                        filters={
+                            "link_doctype": "Customer",
+                            "link_name": customer_name,
+                            "parenttype": "Address",
+                        },
+                        limit_page_length=1,
+                    )
+                    if dyn:
+                        link_doc = self.client.get_doc("Dynamic Link", dyn[0]["name"])
+                        if link_doc.get("parent"):
+                            addr_doc = self.client.get_doc("Address", link_doc["parent"])
+                except Exception as exc:
+                    logger.debug(f"Error fetching Address by Dynamic Link {customer_name}: {exc}")
+
+            if addr_doc:
+                parts = [
+                    addr_doc.get("address_line1"),
+                    addr_doc.get("address_line2"),
+                    addr_doc.get("city"),
+                    addr_doc.get("state"),
+                    addr_doc.get("pincode"),
+                    addr_doc.get("country"),
+                ]
+                valid_parts = [
+                    str(p).strip()
+                    for p in parts
+                    if p and str(p).strip() and str(p).strip().lower() != "none"
+                ]
+                primary_address = ", ".join(valid_parts)
+                if not email_id and addr_doc.get("email_id"):
+                    email_id = str(addr_doc["email_id"]).strip()
+                if not mobile_no and addr_doc.get("phone"):
+                    mobile_no = str(addr_doc["phone"]).strip()
+
+        # 2. Check Contact if email or mobile is missing
+        if not email_id or not mobile_no:
+            contact_doc = None
+            if customer_doc.get("customer_primary_contact"):
+                try:
+                    contact_doc = self.client.get_doc(
+                        "Contact", customer_doc["customer_primary_contact"]
+                    )
+                except Exception as exc:
+                    logger.debug(f"Error fetching Contact by customer_primary_contact: {exc}")
+
+            if not contact_doc:
+                try:
+                    dyn = self.client.get_list(
+                        doctype="Dynamic Link",
+                        filters={
+                            "link_doctype": "Customer",
+                            "link_name": customer_name,
+                            "parenttype": "Contact",
+                        },
+                        limit_page_length=1,
+                    )
+                    if dyn:
+                        link_doc = self.client.get_doc("Dynamic Link", dyn[0]["name"])
+                        if link_doc.get("parent"):
+                            contact_doc = self.client.get_doc("Contact", link_doc["parent"])
+                except Exception as exc:
+                    logger.debug(f"Error fetching Contact by Dynamic Link {customer_name}: {exc}")
+
+            if contact_doc:
+                if not email_id:
+                    email_id = str(contact_doc.get("email_id") or "").strip()
+                    if not email_id and contact_doc.get("email_ids"):
+                        for em in contact_doc["email_ids"]:
+                            if em.get("email_id"):
+                                email_id = str(em["email_id"]).strip()
+                                break
+                if not mobile_no:
+                    mobile_no = str(
+                        contact_doc.get("mobile_no") or contact_doc.get("phone") or ""
+                    ).strip()
+                    if not mobile_no and contact_doc.get("phone_nos"):
+                        for ph in contact_doc["phone_nos"]:
+                            if ph.get("phone"):
+                                mobile_no = str(ph["phone"]).strip()
+                                break
+
+        return {
+            "email_id": email_id,
+            "mobile_no": mobile_no,
+            "primary_address": primary_address,
+        }
+
+    def _get_customer_eval_data(self, customer_id: str):
+        """
+        Internal helper to fetch customer docs, loans, schedules, demands, and issues,
+        then run the Signal Engine evaluation.
         """
         if not customer_id or not customer_id.strip():
             raise InvalidParameterError(
@@ -333,6 +491,12 @@ class CustomerService:
             limit_page_length=50,
         )
 
+        product_map = frappe_service.get_loan_product_map()
+        for loan in loans:
+            raw_prod = loan.get("loan_product")
+            if raw_prod:
+                loan["loan_product"] = product_map.get(raw_prod, raw_prod)
+
         loan_names = [l["name"] for l in loans if l.get("name")]
 
         # 3. Fetch Schedules for these loans
@@ -382,6 +546,15 @@ class CustomerService:
             issues=issues,
         )
 
+        return eval_res, loans, issues
+
+    def get_customer_quick_view(self, customer_id: str, include_ai: bool = True) -> CustomerQuickViewResponse:
+        """
+        Returns full WHO / WHY / WHAT payload for a single customer drawer.
+        When include_ai=False, skips LLM calls and returns immediately (< 20ms).
+        """
+        eval_res, loans, issues = self._get_customer_eval_data(customer_id)
+
         who_obj = CustomerQuickViewWho(
             customer_name=eval_res.customer_name,
             customer_type=eval_res.customer_type,
@@ -421,17 +594,33 @@ class CustomerService:
             urgency_level=eval_res.urgency_level,
         )
 
+        # 6. Optional LLM Risk Reasons
+        llm_insight = None
+        if include_ai:
+            llm_insight = llm_service.get_quick_view_insight(eval_res)
+            why_obj.risk_reasons = llm_insight.risk_reasons
+
         return CustomerQuickViewResponse(
             customer_id=customer_id,
             who=who_obj,
             why=why_obj,
             what=what_obj,
             scores=scores_obj,
+            llm=llm_insight,
         )
 
-    def get_customer_full_profile(self, customer_id: str) -> CustomerFullProfileResponse:
+    def get_customer_quick_view_ai_insights(self, customer_id: str) -> LLMInsight:
+        """
+        Independently generates LLM-powered risk reasons for a customer.
+        Used by the frontend to asynchronously load AI insight cards without blocking the drawer UI.
+        """
+        eval_res, _, _ = self._get_customer_eval_data(customer_id)
+        return llm_service.get_quick_view_insight(eval_res)
+
+    def get_customer_full_profile(self, customer_id: str, include_ai: bool = True) -> CustomerFullProfileResponse:
         """
         Returns complete customer dossier for the dedicated Full Profile Page.
+        When include_ai=False, skips LLM generation and returns immediately.
         Raises EntityNotFoundError if customer does not exist.
         """
         if not customer_id or not customer_id.strip():
@@ -451,7 +640,8 @@ class CustomerService:
                     fields=[
                         "name", "customer_name", "customer_type", "customer_group",
                         "territory", "market_segment", "industry", "mobile_no",
-                        "email_id", "primary_address", "tax_id", "website", "creation"
+                        "email_id", "primary_address", "customer_primary_address",
+                        "customer_primary_contact", "tax_id", "website", "creation"
                     ],
                     filters={"name": customer_id},
                     limit_page_length=1,
@@ -462,7 +652,8 @@ class CustomerService:
                         fields=[
                             "name", "customer_name", "customer_type", "customer_group",
                             "territory", "market_segment", "industry", "mobile_no",
-                            "email_id", "primary_address", "tax_id", "website", "creation"
+                            "email_id", "primary_address", "customer_primary_address",
+                            "customer_primary_contact", "tax_id", "website", "creation"
                         ],
                         filters={"customer_name": customer_id},
                         limit_page_length=1,
@@ -495,6 +686,13 @@ class CustomerService:
             limit_page_length=100,
             order_by="creation desc",
         )
+
+        product_map = frappe_service.get_loan_product_map()
+        for loan in loans:
+            raw_prod = loan.get("loan_product")
+            if raw_prod:
+                loan["loan_product"] = product_map.get(raw_prod, raw_prod)
+
         loan_names = [l["name"] for l in loans if l.get("name")]
 
         # 3. Fetch Schedules, Demands, and Repayments
@@ -578,6 +776,12 @@ class CustomerService:
         total_repaid = sum(float(r.get("amount_paid") or 0.0) for r in repayments)
         total_shortfall = sum(float(r.get("shortfall_amount") or 0.0) for r in repayments)
 
+        # Fetch and enrich registered address, email, and phone from Frappe
+        contact_and_address = self._get_customer_contact_and_address(
+            customer_name=customer_doc.get("name") or customer_id,
+            customer_doc=customer_doc,
+        )
+
         customer_header = CustomerProfileHeader(
             name=customer_doc.get("name") or customer_id,
             customer_name=customer_doc.get("customer_name") or customer_id,
@@ -586,9 +790,9 @@ class CustomerService:
             market_segment=customer_doc.get("market_segment") or "Middle Income",
             territory=customer_doc.get("territory") or "India",
             industry=customer_doc.get("industry") or "",
-            mobile_no=customer_doc.get("mobile_no") or "",
-            email_id=customer_doc.get("email_id") or "",
-            primary_address=customer_doc.get("primary_address") or "",
+            mobile_no=contact_and_address["mobile_no"],
+            email_id=contact_and_address["email_id"],
+            primary_address=contact_and_address["primary_address"],
             tax_id=customer_doc.get("tax_id") or "",
             website=customer_doc.get("website") or "",
             creation=str(customer_doc.get("creation") or ""),
@@ -604,6 +808,11 @@ class CustomerService:
             total_loans_count=len(loans),
         )
 
+        # 7. Optional LLM Profile Insights (Risk Reasons + Recommended Actions)
+        llm_insight = None
+        if include_ai:
+            llm_insight = llm_service.get_profile_insight(eval_res)
+
         return CustomerFullProfileResponse(
             customer_id=customer_id,
             customer=customer_header,
@@ -614,7 +823,16 @@ class CustomerService:
             repayments=repayments,
             issues=issues,
             evaluation=eval_res.model_dump(),
+            llm=llm_insight,
         )
+
+    def get_customer_full_profile_ai_insights(self, customer_id: str) -> LLMInsight:
+        """
+        Independently generates LLM-powered risk reasons and recommended actions for a customer profile.
+        Used by the frontend to asynchronously load AI insight cards without blocking the profile page UI.
+        """
+        eval_res, _, _ = self._get_customer_eval_data(customer_id)
+        return llm_service.get_profile_insight(eval_res)
 
 
 customer_service = CustomerService()

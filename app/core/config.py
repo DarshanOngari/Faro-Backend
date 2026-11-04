@@ -25,6 +25,11 @@ class Settings(BaseSettings):
     FRAPPE_API_KEY: Optional[str] = None
     FRAPPE_API_SECRET: Optional[str] = None
 
+    # Gemini LLM Integration
+    GEMINI_API_KEY: Optional[str] = None
+    GEMINI_MODEL: str = "gemini-flash-lite-latest"
+    GEMINI_TIMEOUT_SECONDS: int = 15
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
