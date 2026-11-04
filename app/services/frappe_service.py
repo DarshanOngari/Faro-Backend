@@ -17,6 +17,48 @@ logger = logging.getLogger("faro.frappe_service")
 class FrappeService:
     def __init__(self):
         self.client = frappe_client
+        self._product_map_cache: Optional[Dict[str, str]] = None
+
+    def get_loan_product_map(self) -> Dict[str, str]:
+        """
+        Fetch loan product mapping from Frappe NBFC Core (name -> product_name).
+        Cached in memory with fallback defaults.
+        """
+        if self._product_map_cache is not None:
+            return self._product_map_cache
+
+        fallback = {
+            "BL-GROW-01": "SME Growth Business Loan",
+            "CV-FLEET-01": "Commercial Vehicle & Fleet Loan",
+            "IPL-DIGI-01": "Instant Digital Personal Loan",
+            "MBL-RETAIL-01": "Micro Business Retail Loan",
+            "MED-EQUIP-01": "Medical Equipment Finance",
+            "PL-EXP-01": "Express Personal Loan",
+            "PROF-PRAC-01": "Professional Practice Loan",
+        }
+        try:
+            products = self.client.get_list(
+                doctype="Loan Product",
+                fields=["name", "product_name"],
+                limit_page_length=100,
+            )
+            mapping = {
+                p["name"]: p.get("product_name") or p["name"]
+                for p in products
+                if p.get("name")
+            }
+            self._product_map_cache = {**fallback, **mapping}
+        except Exception as exc:
+            logger.warning(f"Error fetching loan products from Frappe: {exc}")
+            self._product_map_cache = fallback
+
+        return self._product_map_cache
+
+    def resolve_product_name(self, product_code: Optional[str]) -> str:
+        if not product_code:
+            return "General Loan"
+        product_map = self.get_loan_product_map()
+        return product_map.get(product_code, product_code)
 
     def get_loans(
         self,
@@ -73,6 +115,13 @@ class FrappeService:
             order_by="creation desc",
         )
 
+        product_map = self.get_loan_product_map()
+        for loan in raw_loans:
+            raw_prod = loan.get("loan_product")
+            if raw_prod:
+                loan["raw_loan_product"] = raw_prod
+                loan["loan_product"] = product_map.get(raw_prod, raw_prod)
+
         # Apply search filter if provided
         if search:
             query = search.strip().lower()
@@ -82,6 +131,7 @@ class FrappeService:
                 if query in str(loan.get("name", "")).lower()
                 or query in str(loan.get("applicant", "")).lower()
                 or query in str(loan.get("loan_product", "")).lower()
+                or query in str(loan.get("raw_loan_product", "")).lower()
             ]
         else:
             filtered_loans = raw_loans
@@ -209,6 +259,10 @@ class FrappeService:
         loan_doc["demands"] = demands
         loan_doc["repayment_schedule"] = repayment_schedule_entries
 
+        raw_prod = loan_doc.get("loan_product")
+        if raw_prod:
+            loan_doc["loan_product"] = self.resolve_product_name(raw_prod)
+
         return LoanDetailResponse.model_validate(loan_doc)
 
     def get_dashboard_summary(self) -> DashboardSummaryResponse:
@@ -234,6 +288,12 @@ class FrappeService:
             limit_page_length=200,
             order_by="creation desc",
         )
+
+        product_map = self.get_loan_product_map()
+        for l in loans:
+            raw_prod = l.get("loan_product")
+            if raw_prod:
+                l["loan_product"] = product_map.get(raw_prod, raw_prod)
 
         total_loans = len(loans)
         active_loans = [l for l in loans if l.get("status") in ["Active", "Disbursed"]]
