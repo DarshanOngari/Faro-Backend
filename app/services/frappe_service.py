@@ -1,8 +1,9 @@
 import logging
 from datetime import datetime, date
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
-from app.core.exceptions import EntityNotFoundError, InvalidParameterError
+from app.core.config import settings
+from app.core.exceptions import EntityNotFoundError, InvalidParameterError, PermissionDeniedError
 from app.integrations.frappe.client import frappe_client
 from app.schemas.loan import (
     DashboardSummaryResponse,
@@ -18,6 +19,21 @@ class FrappeService:
     def __init__(self):
         self.client = frappe_client
         self._product_map_cache: Optional[Dict[str, str]] = None
+
+    def _get_scoped_customer_ids(self, rm_email: Optional[str]) -> Optional[Set[str]]:
+        """
+        When ENFORCE_RM_SCOPING is enabled, fetch Customer IDs assigned to the logged-in RM.
+        Returns None when scoping is disabled.
+        """
+        if not settings.ENFORCE_RM_SCOPING or not rm_email:
+            return None
+        customers = self.client.get_list(
+            doctype="Customer",
+            fields=["name"],
+            filters={"account_manager": rm_email},
+            limit_page_length=500,
+        )
+        return {c["name"] for c in customers if c.get("name")}
 
     def get_loan_product_map(self) -> Dict[str, str]:
         """
@@ -66,6 +82,7 @@ class FrappeService:
         search: Optional[str] = None,
         limit: int = 50,
         offset: int = 0,
+        rm_email: Optional[str] = None,
     ) -> LoanListResponse:
         """
         Fetch loans from Frappe with optional status filter and client-side or backend search.
@@ -99,6 +116,12 @@ class FrappeService:
         ]
 
         filters: Dict[str, Any] = {}
+        allowed_customers = self._get_scoped_customer_ids(rm_email)
+        if allowed_customers is not None:
+            if not allowed_customers:
+                return LoanListResponse(total=0, limit=limit, offset=offset, items=[])
+            filters["applicant"] = ["in", sorted(allowed_customers)]
+
         if status and status.lower() != "all":
             if status.lower() in ["disbursed", "active"]:
                 filters["status"] = ["in", ["Active", "Disbursed"]]
@@ -148,7 +171,7 @@ class FrappeService:
             items=items,
         )
 
-    def get_loan_by_id(self, loan_name: str) -> LoanDetailResponse:
+    def get_loan_by_id(self, loan_name: str, rm_email: Optional[str] = None) -> LoanDetailResponse:
         """
         Fetch complete loan details by Frappe document name along with linked accounting records.
         Raises EntityNotFoundError if loan does not exist.
@@ -166,6 +189,10 @@ class FrappeService:
                 entity_name="Loan",
                 entity_id=loan_name,
             )
+
+        allowed_customers = self._get_scoped_customer_ids(rm_email)
+        if allowed_customers is not None and loan_doc.get("applicant") not in allowed_customers:
+            raise PermissionDeniedError(detail="You do not have access to this loan record")
 
         # Fetch disbursements
         try:
@@ -265,7 +292,7 @@ class FrappeService:
 
         return LoanDetailResponse.model_validate(loan_doc)
 
-    def get_dashboard_summary(self) -> DashboardSummaryResponse:
+    def get_dashboard_summary(self, rm_email: Optional[str] = None) -> DashboardSummaryResponse:
         """
         Roll up portfolio metrics from real Frappe Loan data.
         Returns validated DashboardSummaryResponse.
@@ -282,9 +309,17 @@ class FrappeService:
             "posting_date",
         ]
 
+        filters: Optional[Dict[str, Any]] = None
+        allowed_customers = self._get_scoped_customer_ids(rm_email)
+        if allowed_customers is not None:
+            if not allowed_customers:
+                return DashboardSummaryResponse()
+            filters = {"applicant": ["in", sorted(allowed_customers)]}
+
         loans = self.client.get_list(
             doctype="Loan",
             fields=fields,
+            filters=filters,
             limit_page_length=200,
             order_by="creation desc",
         )

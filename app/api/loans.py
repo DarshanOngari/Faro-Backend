@@ -20,7 +20,7 @@ def get_dashboard_summary(
     """
     Get live portfolio KPI rollup and recent loans for the Relationship Manager.
     """
-    return frappe_service.get_dashboard_summary()
+    return frappe_service.get_dashboard_summary(rm_email=current_user.email)
 
 
 @router.get("/loans", response_model=LoanListResponse)
@@ -39,6 +39,7 @@ def list_loans(
         search=search,
         limit=limit,
         offset=offset,
+        rm_email=current_user.email,
     )
 
 
@@ -50,4 +51,4 @@ def get_loan_details(
     """
     Get complete loan record by document name (e.g. ACC-LOAN-2026-00101).
     """
-    return frappe_service.get_loan_by_id(loan_name=loan_name)
+    return frappe_service.get_loan_by_id(loan_name=loan_name, rm_email=current_user.email)

@@ -25,7 +25,10 @@ class GeminiClient:
     def client(self) -> Optional[genai.Client]:
         if self._client is None and self.api_key:
             try:
-                self._client = genai.Client(api_key=self.api_key)
+                self._client = genai.Client(
+                    api_key=self.api_key,
+                    http_options=types.HttpOptions(timeout=self.timeout_seconds * 1000),
+                )
             except Exception as e:
                 logger.error(f"Failed to initialize Gemini Client: {e}")
                 self._client = None
@@ -44,6 +47,7 @@ class GeminiClient:
                 config=types.GenerateContentConfig(
                     max_output_tokens=5,
                     temperature=0.0,
+                    http_options=types.HttpOptions(timeout=self.timeout_seconds * 1000),
                 ),
             )
             return {
@@ -79,6 +83,7 @@ class GeminiClient:
                 config_params: Dict[str, Any] = {
                     "response_mime_type": "application/json",
                     "temperature": 0.2,
+                    "http_options": types.HttpOptions(timeout=self.timeout_seconds * 1000),
                 }
                 if system_instruction:
                     config_params["system_instruction"] = system_instruction

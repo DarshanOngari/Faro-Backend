@@ -1,8 +1,11 @@
 import logging
+import threading
+import time
 from collections import defaultdict
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
-from app.core.exceptions import EntityNotFoundError, InvalidParameterError
+from app.core.config import settings
+from app.core.exceptions import EntityNotFoundError, InvalidParameterError, PermissionDeniedError
 from app.integrations.frappe.client import frappe_client
 from app.schemas.customer import (
     CustomerFinancialSummary,
@@ -19,6 +22,7 @@ from app.schemas.customer import (
     SummaryKPIs,
     LLMInsight,
 )
+from app.schemas.signal import PortfolioValuePercentiles
 from app.services.signal_engine import (
     calculate_portfolio_value_percentiles,
     evaluate_customer,
@@ -32,6 +36,99 @@ logger = logging.getLogger("faro.customer_service")
 class CustomerService:
     def __init__(self):
         self.client = frappe_client
+        self._eval_cache_ttl = 30.0
+        self._percentiles_cache_ttl = 300.0
+        self._eval_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._percentiles_cache: Optional[Tuple[float, Optional[str], PortfolioValuePercentiles]] = None
+        self._locks_guard = threading.Lock()
+        self._customer_locks: Dict[str, threading.Lock] = {}
+        self._percentiles_lock = threading.Lock()
+
+    def clear_cache(self) -> None:
+        """Clear cached per-customer evaluations and portfolio percentiles."""
+        with self._locks_guard:
+            self._eval_cache.clear()
+        with self._percentiles_lock:
+            self._percentiles_cache = None
+
+    def _get_customer_lock(self, key: str) -> threading.Lock:
+        with self._locks_guard:
+            lock = self._customer_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._customer_locks[key] = lock
+            return lock
+
+    def _scope_key(self, rm_email: Optional[str]) -> Optional[str]:
+        if settings.ENFORCE_RM_SCOPING and rm_email:
+            return rm_email.strip().lower()
+        return None
+
+    def _get_scoped_customer_ids(self, rm_email: Optional[str]) -> Optional[Set[str]]:
+        """
+        When ENFORCE_RM_SCOPING is enabled, fetch Customer IDs assigned to the logged-in RM.
+        Returns None when RM scoping is disabled.
+        """
+        scope_key = self._scope_key(rm_email)
+        if not scope_key:
+            return None
+        customers = self.client.get_list(
+            doctype="Customer",
+            fields=["name"],
+            filters={"account_manager": rm_email.strip()},
+            limit_page_length=500,
+        )
+        return {c["name"] for c in customers if c.get("name")}
+
+    def _get_portfolio_value_percentiles(
+        self, rm_email: Optional[str] = None
+    ) -> Optional[PortfolioValuePercentiles]:
+        """
+        Return cached live portfolio exposure percentiles (p60/p90) so /quick-view and /profile
+        compute the same relative value_score as /priority-queue without repeated portfolio scans.
+        """
+        scope_key = self._scope_key(rm_email)
+        now = time.monotonic()
+        cached = self._percentiles_cache
+        if cached and cached[1] == scope_key and (now - cached[0]) < self._percentiles_cache_ttl:
+            return cached[2]
+
+        with self._percentiles_lock:
+            now = time.monotonic()
+            cached = self._percentiles_cache
+            if cached and cached[1] == scope_key and (now - cached[0]) < self._percentiles_cache_ttl:
+                return cached[2]
+
+            try:
+                loan_filters: Optional[Dict[str, Any]] = None
+                allowed_ids = self._get_scoped_customer_ids(rm_email)
+                if allowed_ids is not None:
+                    if not allowed_ids:
+                        percentiles = calculate_portfolio_value_percentiles({})
+                        self._percentiles_cache = (time.monotonic(), scope_key, percentiles)
+                        return percentiles
+                    loan_filters = {"applicant": ["in", sorted(allowed_ids)]}
+
+                loans = self.client.get_list(
+                    doctype="Loan",
+                    fields=["applicant", "disbursed_amount", "loan_amount"],
+                    filters=loan_filters,
+                    limit_page_length=500,
+                    order_by="creation desc",
+                )
+                customers_exposure: Dict[str, float] = defaultdict(float)
+                for l in loans:
+                    applicant = l.get("applicant")
+                    if applicant:
+                        customers_exposure[applicant] += float(
+                            l.get("disbursed_amount") or l.get("loan_amount") or 0.0
+                        )
+                percentiles = calculate_portfolio_value_percentiles(dict(customers_exposure))
+                self._percentiles_cache = (time.monotonic(), scope_key, percentiles)
+                return percentiles
+            except Exception as exc:
+                logger.warning(f"Unable to compute live portfolio percentiles; falling back to baseline: {exc}")
+                return None
 
     def get_portfolio_priority_queue(
         self,
@@ -39,6 +136,7 @@ class CustomerService:
         risk_filter: Optional[str] = None,
         limit: int = 50,
         offset: int = 0,
+        rm_email: Optional[str] = None,
     ) -> PriorityQueueResponse:
         """
         Fetches all active loans and related operational signals from Frappe NBFC,
@@ -55,6 +153,48 @@ class CustomerService:
                 detail="Offset must be non-negative",
                 parameter_name="offset",
             )
+
+        scope_key = self._scope_key(rm_email)
+        allowed_ids: Optional[Set[str]] = None
+        if scope_key:
+            customer_fields = [
+                "name",
+                "customer_name",
+                "customer_type",
+                "customer_group",
+                "territory",
+                "market_segment",
+                "industry",
+                "account_manager",
+            ]
+            customer_list = self.client.get_list(
+                doctype="Customer",
+                fields=customer_fields,
+                filters={"account_manager": rm_email.strip()},
+                limit_page_length=500,
+            )
+            allowed_ids = {c.get("name") for c in customer_list if c.get("name")}
+            if not allowed_ids:
+                empty_kpis = SummaryKPIs(
+                    total_customers=0,
+                    action_needed_count=0,
+                    critical_risk_count=0,
+                    high_risk_count=0,
+                    medium_risk_count=0,
+                    low_risk_count=0,
+                    at_risk_exposure=0.0,
+                )
+                return PriorityQueueResponse(
+                    total=0,
+                    unfiltered_total=0,
+                    limit=limit,
+                    offset=offset,
+                    summary_kpis=empty_kpis,
+                    live_signals=[],
+                    items=[],
+                )
+        else:
+            customer_list = []
 
         # 1. Fetch all loans
         loan_fields = [
@@ -75,6 +215,7 @@ class CustomerService:
         loans = self.client.get_list(
             doctype="Loan",
             fields=loan_fields,
+            filters={"applicant": ["in", sorted(allowed_ids)]} if allowed_ids is not None else None,
             limit_page_length=500,
             order_by="creation desc",
         )
@@ -92,21 +233,22 @@ class CustomerService:
             if applicant:
                 loans_by_customer[applicant].append(loan)
 
-        # 3. Fetch Customer records
-        customer_fields = [
-            "name",
-            "customer_name",
-            "customer_type",
-            "customer_group",
-            "territory",
-            "market_segment",
-            "industry",
-        ]
-        customer_list = self.client.get_list(
-            doctype="Customer",
-            fields=customer_fields,
-            limit_page_length=500,
-        )
+        # 3. Fetch Customer records (if not already fetched for RM scoping)
+        if not scope_key:
+            customer_fields = [
+                "name",
+                "customer_name",
+                "customer_type",
+                "customer_group",
+                "territory",
+                "market_segment",
+                "industry",
+            ]
+            customer_list = self.client.get_list(
+                doctype="Customer",
+                fields=customer_fields,
+                limit_page_length=500,
+            )
         customer_map = {c.get("name"): c for c in customer_list if c.get("name")}
 
         # 4. Fetch overdue Loan Repayment Schedules
@@ -136,10 +278,14 @@ class CustomerService:
                 demands_by_loan[l_name].append(d)
 
         # 6. Fetch open service tickets (Issues)
+        issue_filters: Dict[str, Any] = {"status": ["in", ["Open", "Replied"]]}
+        if allowed_ids is not None:
+            issue_filters["customer"] = ["in", sorted(allowed_ids)]
+
         issues = self.client.get_list(
             doctype="Issue",
             fields=["name", "customer", "status", "priority", "subject", "opening_date"],
-            filters={"status": ["in", ["Open", "Replied"]]},
+            filters=issue_filters,
             limit_page_length=500,
         )
         issues_by_customer: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -156,6 +302,10 @@ class CustomerService:
                 for l in cust_loans
             )
         portfolio_percentiles = calculate_portfolio_value_percentiles(customers_exposure)
+        with self._percentiles_lock:
+            self._percentiles_cache = (time.monotonic(), scope_key, portfolio_percentiles)
+        with self._locks_guard:
+            self._eval_cache.clear()
 
         # 8. Evaluate each customer via Signal Engine
         evaluated_queue: List[Dict[str, Any]] = []
@@ -423,10 +573,13 @@ class CustomerService:
             "primary_address": primary_address,
         }
 
-    def _get_customer_eval_data(self, customer_id: str):
+    def _get_customer_bundle(
+        self, customer_id: str, rm_email: Optional[str] = None
+    ) -> Dict[str, Any]:
         """
-        Internal helper to fetch customer docs, loans, schedules, demands, and issues,
-        then run the Signal Engine evaluation.
+        Fetch and evaluate a single customer's core Frappe bundle (Customer, Loans, Schedules,
+        Demands, Issues, Signal Engine Evaluation) using a per-customer singleflight lock and
+        short-TTL cache so concurrent core + /ai-insights requests share one Frappe fetch cycle.
         """
         if not customer_id or not customer_id.strip():
             raise InvalidParameterError(
@@ -434,126 +587,181 @@ class CustomerService:
                 parameter_name="customer_id",
             )
 
-        # 1. Fetch Customer record
-        customer_doc = None
-        try:
-            customer_doc = self.client.get_doc(doctype="Customer", name=customer_id)
-        except EntityNotFoundError:
-            # Try matching by name or customer_name in customer list
+        scope_key = self._scope_key(rm_email)
+        cache_key = f"{scope_key or '*'}:{customer_id}"
+        lock = self._get_customer_lock(cache_key)
+
+        with lock:
+            now = time.monotonic()
+            with self._locks_guard:
+                cached = self._eval_cache.get(cache_key)
+            if cached and (now - cached[0]) < self._eval_cache_ttl:
+                return cached[1]
+
+            # 1. Fetch Customer record
+            customer_fields = [
+                "name", "customer_name", "customer_type", "customer_group",
+                "territory", "market_segment", "industry", "mobile_no",
+                "email_id", "primary_address", "customer_primary_address",
+                "customer_primary_contact", "tax_id", "website", "creation",
+                "account_manager",
+            ]
+            customer_doc = None
             try:
-                customers = self.client.get_list(
-                    doctype="Customer",
-                    filters={"name": customer_id},
-                    limit_page_length=1,
-                )
-                if not customers:
+                customer_doc = self.client.get_doc(doctype="Customer", name=customer_id)
+            except EntityNotFoundError:
+                try:
                     customers = self.client.get_list(
                         doctype="Customer",
-                        filters={"customer_name": customer_id},
+                        fields=customer_fields,
+                        filters={"name": customer_id},
                         limit_page_length=1,
                     )
-                if customers:
-                    customer_doc = customers[0]
-            except Exception as exc:
-                logger.warning(f"Error checking customer list for {customer_id}: {exc}")
-                customer_doc = None
+                    if not customers:
+                        customers = self.client.get_list(
+                            doctype="Customer",
+                            fields=customer_fields,
+                            filters={"customer_name": customer_id},
+                            limit_page_length=1,
+                        )
+                    if customers:
+                        customer_doc = customers[0]
+                except Exception as exc:
+                    logger.warning(f"Error checking customer list for {customer_id}: {exc}")
+                    customer_doc = None
 
-        if not customer_doc:
-            raise EntityNotFoundError(
-                detail=f"Customer '{customer_id}' not found",
-                entity_name="Customer",
-                entity_id=customer_id,
+            if not customer_doc:
+                raise EntityNotFoundError(
+                    detail=f"Customer '{customer_id}' not found",
+                    entity_name="Customer",
+                    entity_id=customer_id,
+                )
+
+            if scope_key:
+                cust_mgr = str(customer_doc.get("account_manager") or "").strip().lower()
+                if cust_mgr != scope_key:
+                    raise PermissionDeniedError(
+                        detail="You do not have access to this customer record"
+                    )
+
+            # 2. Fetch Loans for this applicant
+            loan_fields = [
+                "name", "applicant", "loan_amount", "disbursed_amount", "status",
+                "days_past_due", "is_npa", "manual_npa", "loan_restructure_count",
+                "written_off_amount", "loan_product", "posting_date", "rate_of_interest",
+                "monthly_repayment_amount", "repayment_periods", "repayment_frequency",
+                "company",
+            ]
+            loans = self.client.get_list(
+                doctype="Loan",
+                fields=loan_fields,
+                filters={"applicant": customer_id},
+                limit_page_length=100,
+                order_by="creation desc",
             )
 
-        # 2. Fetch Loans for this applicant
-        loan_fields = [
-            "name",
-            "applicant",
-            "loan_amount",
-            "disbursed_amount",
-            "status",
-            "days_past_due",
-            "is_npa",
-            "manual_npa",
-            "loan_restructure_count",
-            "written_off_amount",
-            "loan_product",
-            "posting_date",
-            "rate_of_interest",
-            "monthly_repayment_amount",
-            "repayment_periods",
-            "company",
-        ]
-        loans = self.client.get_list(
-            doctype="Loan",
-            fields=loan_fields,
-            filters={"applicant": customer_id},
-            limit_page_length=50,
-        )
+            product_map = frappe_service.get_loan_product_map()
+            for loan in loans:
+                raw_prod = loan.get("loan_product")
+                if raw_prod:
+                    loan["loan_product"] = product_map.get(raw_prod, raw_prod)
 
-        product_map = frappe_service.get_loan_product_map()
-        for loan in loans:
-            raw_prod = loan.get("loan_product")
-            if raw_prod:
-                loan["loan_product"] = product_map.get(raw_prod, raw_prod)
+            loan_names = [l["name"] for l in loans if l.get("name")]
 
-        loan_names = [l["name"] for l in loans if l.get("name")]
+            # 3. Fetch Schedules and Demands for these loans
+            schedules: List[Dict[str, Any]] = []
+            demands: List[Dict[str, Any]] = []
+            if loan_names:
+                try:
+                    schedules = self.client.get_list(
+                        doctype="Loan Repayment Schedule",
+                        fields=[
+                            "name", "loan", "total_installments_paid", "total_installments_raised",
+                            "total_installments_overdue", "status", "monthly_repayment_amount",
+                            "repayment_start_date", "maturity_date",
+                        ],
+                        filters={"loan": ["in", loan_names]},
+                        limit_page_length=200,
+                    )
+                except Exception as exc:
+                    logger.warning(f"Error fetching schedules for customer {customer_id}: {exc}")
+                    schedules = []
 
-        # 3. Fetch Schedules for these loans
-        schedules: List[Dict[str, Any]] = []
-        demands: List[Dict[str, Any]] = []
-        if loan_names:
+                try:
+                    demands = self.client.get_list(
+                        doctype="Loan Demand",
+                        fields=[
+                            "name", "loan", "applicant", "demand_date", "demand_type", "demand_subtype",
+                            "demand_amount", "paid_amount", "waived_amount", "outstanding_amount",
+                        ],
+                        filters={"loan": ["in", loan_names]},
+                        limit_page_length=200,
+                        order_by="demand_date desc",
+                    )
+                except Exception as exc:
+                    logger.warning(f"Error fetching demands for customer {customer_id}: {exc}")
+                    demands = []
+
+            # 4. Fetch Issues for this customer
             try:
-                schedules = self.client.get_list(
-                    doctype="Loan Repayment Schedule",
-                    fields=["name", "loan", "total_installments_overdue", "status", "monthly_repayment_amount"],
-                    filters={"loan": ["in", loan_names]},
-                    limit_page_length=200,
+                issues = self.client.get_list(
+                    doctype="Issue",
+                    fields=["name", "customer", "status", "priority", "subject", "opening_date", "description"],
+                    filters={"customer": customer_id},
+                    limit_page_length=100,
+                    order_by="opening_date desc",
                 )
             except Exception as exc:
-                logger.warning(f"Error fetching schedules for quick view customer {customer_id}: {exc}")
-                schedules = []
+                logger.warning(f"Error fetching issues for customer {customer_id}: {exc}")
+                issues = []
 
-            try:
-                demands = self.client.get_list(
-                    doctype="Loan Demand",
-                    fields=["name", "loan", "outstanding_amount", "demand_date"],
-                    filters={"loan": ["in", loan_names]},
-                    limit_page_length=200,
-                )
-            except Exception as exc:
-                logger.warning(f"Error fetching demands for quick view customer {customer_id}: {exc}")
-                demands = []
-
-        # 4. Fetch Issues for this customer
-        try:
-            issues = self.client.get_list(
-                doctype="Issue",
-                fields=["name", "customer", "status", "priority", "subject", "opening_date", "description"],
-                filters={"customer": customer_id},
-                limit_page_length=50,
+            # 5. Evaluate via Signal Engine using live portfolio percentiles
+            portfolio_percentiles = self._get_portfolio_value_percentiles(rm_email=rm_email)
+            eval_res = evaluate_customer(
+                customer=customer_doc,
+                loans=loans,
+                repayment_schedules=schedules,
+                demands=demands,
+                issues=issues,
+                portfolio_value_percentiles=portfolio_percentiles,
             )
-        except Exception as exc:
-            logger.warning(f"Error fetching issues for quick view customer {customer_id}: {exc}")
-            issues = []
 
-        # 5. Evaluate via Signal Engine
-        eval_res = evaluate_customer(
-            customer=customer_doc,
-            loans=loans,
-            repayment_schedules=schedules,
-            demands=demands,
-            issues=issues,
-        )
+            bundle = {
+                "customer_doc": customer_doc,
+                "loans": loans,
+                "schedules": schedules,
+                "demands": demands,
+                "issues": issues,
+                "eval_res": eval_res,
+            }
 
-        return eval_res, loans, issues
+            with self._locks_guard:
+                if len(self._eval_cache) >= 256:
+                    cutoff = time.monotonic() - self._eval_cache_ttl
+                    stale_keys = [k for k, (ts, _) in self._eval_cache.items() if ts < cutoff]
+                    for k in stale_keys:
+                        self._eval_cache.pop(k, None)
+                    if len(self._eval_cache) >= 256:
+                        self._eval_cache.clear()
 
-    def get_customer_quick_view(self, customer_id: str, include_ai: bool = True) -> CustomerQuickViewResponse:
+                self._eval_cache[cache_key] = (time.monotonic(), bundle)
+            return bundle
+
+    def _get_customer_eval_data(self, customer_id: str, rm_email: Optional[str] = None):
+        """
+        Internal helper returning (eval_res, loans, issues) from the shared singleflight bundle.
+        """
+        bundle = self._get_customer_bundle(customer_id, rm_email=rm_email)
+        return bundle["eval_res"], bundle["loans"], bundle["issues"]
+
+    def get_customer_quick_view(
+        self, customer_id: str, include_ai: bool = True, rm_email: Optional[str] = None
+    ) -> CustomerQuickViewResponse:
         """
         Returns full WHO / WHY / WHAT payload for a single customer drawer.
-        When include_ai=False, skips LLM calls and returns immediately (< 20ms).
+        When include_ai=False, skips LLM calls and returns immediately.
         """
-        eval_res, loans, issues = self._get_customer_eval_data(customer_id)
+        eval_res, loans, issues = self._get_customer_eval_data(customer_id, rm_email=rm_email)
 
         who_obj = CustomerQuickViewWho(
             customer_name=eval_res.customer_name,
@@ -609,128 +817,37 @@ class CustomerService:
             llm=llm_insight,
         )
 
-    def get_customer_quick_view_ai_insights(self, customer_id: str) -> LLMInsight:
+    def get_customer_quick_view_ai_insights(
+        self, customer_id: str, rm_email: Optional[str] = None
+    ) -> LLMInsight:
         """
         Independently generates LLM-powered risk reasons for a customer.
         Used by the frontend to asynchronously load AI insight cards without blocking the drawer UI.
         """
-        eval_res, _, _ = self._get_customer_eval_data(customer_id)
+        eval_res, _, _ = self._get_customer_eval_data(customer_id, rm_email=rm_email)
         return llm_service.get_quick_view_insight(eval_res)
 
-    def get_customer_full_profile(self, customer_id: str, include_ai: bool = True) -> CustomerFullProfileResponse:
+    def get_customer_full_profile(
+        self, customer_id: str, include_ai: bool = True, rm_email: Optional[str] = None
+    ) -> CustomerFullProfileResponse:
         """
         Returns complete customer dossier for the dedicated Full Profile Page.
         When include_ai=False, skips LLM generation and returns immediately.
         Raises EntityNotFoundError if customer does not exist.
         """
-        if not customer_id or not customer_id.strip():
-            raise InvalidParameterError(
-                detail="Customer ID is required",
-                parameter_name="customer_id",
-            )
-
-        # 1. Fetch Customer record
-        customer_doc = None
-        try:
-            customer_doc = self.client.get_doc(doctype="Customer", name=customer_id)
-        except EntityNotFoundError:
-            try:
-                customers = self.client.get_list(
-                    doctype="Customer",
-                    fields=[
-                        "name", "customer_name", "customer_type", "customer_group",
-                        "territory", "market_segment", "industry", "mobile_no",
-                        "email_id", "primary_address", "customer_primary_address",
-                        "customer_primary_contact", "tax_id", "website", "creation"
-                    ],
-                    filters={"name": customer_id},
-                    limit_page_length=1,
-                )
-                if not customers:
-                    customers = self.client.get_list(
-                        doctype="Customer",
-                        fields=[
-                            "name", "customer_name", "customer_type", "customer_group",
-                            "territory", "market_segment", "industry", "mobile_no",
-                            "email_id", "primary_address", "customer_primary_address",
-                            "customer_primary_contact", "tax_id", "website", "creation"
-                        ],
-                        filters={"customer_name": customer_id},
-                        limit_page_length=1,
-                    )
-                if customers:
-                    customer_doc = customers[0]
-            except Exception as exc:
-                logger.warning(f"Error checking customer list for full profile {customer_id}: {exc}")
-                customer_doc = None
-
-        if not customer_doc:
-            raise EntityNotFoundError(
-                detail=f"Customer '{customer_id}' not found",
-                entity_name="Customer",
-                entity_id=customer_id,
-            )
-
-        # 2. Fetch all loans for this customer
-        loan_fields = [
-            "name", "applicant", "loan_amount", "disbursed_amount", "status",
-            "days_past_due", "is_npa", "manual_npa", "loan_restructure_count",
-            "written_off_amount", "loan_product", "posting_date", "rate_of_interest",
-            "monthly_repayment_amount", "repayment_periods", "repayment_frequency",
-            "company",
-        ]
-        loans = self.client.get_list(
-            doctype="Loan",
-            fields=loan_fields,
-            filters={"applicant": customer_id},
-            limit_page_length=100,
-            order_by="creation desc",
-        )
-
-        product_map = frappe_service.get_loan_product_map()
-        for loan in loans:
-            raw_prod = loan.get("loan_product")
-            if raw_prod:
-                loan["loan_product"] = product_map.get(raw_prod, raw_prod)
+        bundle = self._get_customer_bundle(customer_id, rm_email=rm_email)
+        customer_doc = bundle["customer_doc"]
+        loans = bundle["loans"]
+        schedules = bundle["schedules"]
+        demands = bundle["demands"]
+        issues = bundle["issues"]
+        eval_res = bundle["eval_res"]
 
         loan_names = [l["name"] for l in loans if l.get("name")]
 
-        # 3. Fetch Schedules, Demands, and Repayments
-        schedules: List[Dict[str, Any]] = []
-        demands: List[Dict[str, Any]] = []
+        # Fetch Loan Repayments (not needed in quick view / signal engine)
         repayments: List[Dict[str, Any]] = []
-
         if loan_names:
-            try:
-                schedules = self.client.get_list(
-                    doctype="Loan Repayment Schedule",
-                    fields=[
-                        "name", "loan", "total_installments_paid", "total_installments_raised",
-                        "total_installments_overdue", "status", "monthly_repayment_amount",
-                        "repayment_start_date", "maturity_date"
-                    ],
-                    filters={"loan": ["in", loan_names]},
-                    limit_page_length=200,
-                )
-            except Exception as exc:
-                logger.warning(f"Error fetching schedules for full profile customer {customer_id}: {exc}")
-                schedules = []
-
-            try:
-                demands = self.client.get_list(
-                    doctype="Loan Demand",
-                    fields=[
-                        "name", "loan", "applicant", "demand_date", "demand_type", "demand_subtype",
-                        "demand_amount", "paid_amount", "waived_amount", "outstanding_amount"
-                    ],
-                    filters={"loan": ["in", loan_names]},
-                    limit_page_length=200,
-                    order_by="demand_date desc",
-                )
-            except Exception as exc:
-                logger.warning(f"Error fetching demands for full profile customer {customer_id}: {exc}")
-                demands = []
-
             try:
                 repayments = self.client.get_list(
                     doctype="Loan Repayment",
@@ -747,29 +864,7 @@ class CustomerService:
                 logger.warning(f"Error fetching repayments for full profile customer {customer_id}: {exc}")
                 repayments = []
 
-        # 4. Fetch service issues
-        try:
-            issues = self.client.get_list(
-                doctype="Issue",
-                fields=["name", "customer", "status", "priority", "subject", "opening_date", "description"],
-                filters={"customer": customer_id},
-                limit_page_length=100,
-                order_by="opening_date desc",
-            )
-        except Exception as exc:
-            logger.warning(f"Error fetching issues for full profile customer {customer_id}: {exc}")
-            issues = []
-
-        # 5. Evaluate deterministic signals
-        eval_res = evaluate_customer(
-            customer=customer_doc,
-            loans=loans,
-            repayment_schedules=schedules,
-            demands=demands,
-            issues=issues,
-        )
-
-        # 6. Aggregate financials
+        # Aggregate financials
         total_sanctioned = sum(float(l.get("loan_amount") or 0.0) for l in loans)
         total_disbursed = sum(float(l.get("disbursed_amount") or 0.0) for l in loans)
         total_outstanding_demand = sum(float(d.get("outstanding_amount") or 0.0) for d in demands)
@@ -808,7 +903,7 @@ class CustomerService:
             total_loans_count=len(loans),
         )
 
-        # 7. Optional LLM Profile Insights (Risk Reasons + Recommended Actions)
+        # Optional LLM Profile Insights (Risk Reasons + Recommended Actions)
         llm_insight = None
         if include_ai:
             llm_insight = llm_service.get_profile_insight(eval_res)
@@ -826,12 +921,14 @@ class CustomerService:
             llm=llm_insight,
         )
 
-    def get_customer_full_profile_ai_insights(self, customer_id: str) -> LLMInsight:
+    def get_customer_full_profile_ai_insights(
+        self, customer_id: str, rm_email: Optional[str] = None
+    ) -> LLMInsight:
         """
         Independently generates LLM-powered risk reasons and recommended actions for a customer profile.
         Used by the frontend to asynchronously load AI insight cards without blocking the profile page UI.
         """
-        eval_res, _, _ = self._get_customer_eval_data(customer_id)
+        eval_res, _, _ = self._get_customer_eval_data(customer_id, rm_email=rm_email)
         return llm_service.get_profile_insight(eval_res)
 
 

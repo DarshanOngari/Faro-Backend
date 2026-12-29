@@ -14,6 +14,9 @@ class Settings(BaseSettings):
     SECRET_KEY: str = "80ce0e50403fceda9a3796a0fdcff6afdba0b7c4c0f1ccc41b0f6a04b203b031"
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 7  # 7 days
+    # Opt-in RM scoping against Frappe Customer.account_manager; kept False by default
+    # because local registered RM users do not automatically map to Frappe User emails.
+    ENFORCE_RM_SCOPING: bool = False
 
     # Database Configuration (PostgreSQL - for Faro application data)
     # Will be configured and connected in a future phase

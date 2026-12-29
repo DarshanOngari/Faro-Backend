@@ -43,8 +43,6 @@ SIGNAL_RULES: List[SignalRule] = [
     SignalRule("INSTALLMENTS_OVERDUE", True, 2, 2, 10, "MEDIUM", "REPAYMENT", "{count} installments overdue"),
     SignalRule("INSTALLMENTS_OVERDUE", True, 3, 9999, 15, "HIGH", "REPAYMENT", "{count} installments overdue"),
     
-    SignalRule("REPAYMENT_SHORTFALL", True, 1, 999999999, 10, "MEDIUM", "REPAYMENT", "Repayment shortfall of ₹{amount}"),
-    
     SignalRule("OUTSTANDING_DEMAND", True, 1, 999999999, 10, "MEDIUM", "REPAYMENT", "Outstanding EMI demand of ₹{amount}"),
     SignalRule("DEMAND_AGE", True, 31, 9999, 15, "HIGH", "REPAYMENT", "Demand overdue for {days} days"),
 

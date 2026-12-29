@@ -55,7 +55,16 @@ def SessionLocal() -> Session:
 
 def get_db() -> Generator[Session, None, None]:
     """FastAPI dependency for obtaining a database session with automated rollback on failure."""
-    db = SessionLocal()
+    try:
+        db = SessionLocal()
+    except DatabaseConnectionError:
+        raise
+    except Exception as exc:
+        raise DatabaseConnectionError(
+            detail="Database connection unavailable",
+            internal_detail=str(exc),
+        ) from exc
+
     try:
         yield db
     except Exception:

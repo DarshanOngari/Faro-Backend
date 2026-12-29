@@ -1,4 +1,3 @@
-from typing import Generator
 from fastapi import Depends
 from fastapi.security import OAuth2PasswordBearer
 from jose import jwt, JWTError
@@ -8,34 +7,15 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.exceptions import (
     ApplicationError,
-    DatabaseConnectionError,
     DatabaseError,
     EntityNotFoundError,
     PermissionDeniedError,
 )
-from app.db.session import SessionLocal
+from app.db.session import get_db
 from app.models.user import User
 from app.schemas.user import TokenPayload
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="api/auth/login")
-
-
-def get_db() -> Generator[Session, None, None]:
-    try:
-        db = SessionLocal()
-    except Exception as exc:
-        raise DatabaseConnectionError(
-            detail="Database connection unavailable",
-            internal_detail=str(exc),
-        ) from exc
-
-    try:
-        yield db
-    except Exception:
-        db.rollback()
-        raise
-    finally:
-        db.close()
 
 
 def get_current_user(
